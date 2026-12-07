@@ -62,6 +62,7 @@ them automatically, and resolves the full graph in one flow.
 ## Bootstrap Behavior
 
 By default `.depos.cmake` bootstraps `depos 0.5.7` into a hidden top-level `.depos/` directory next to the helper. It keeps the local registry and bootstrap state there too.
+The project-local runtime must report exactly the pinned `DEPOS_BOOTSTRAP_VERSION`: changing the pin re-bootstraps it, and a `cargo install` that yields any other version fails the configure.
 
 If you do not want local bootstrap, install `depos` yourself:
 

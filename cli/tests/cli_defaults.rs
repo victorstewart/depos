@@ -177,3 +177,181 @@ fn cmake_default_variant_matches_cli_variant_and_names_the_host_os() {
         "variant {cli_variant} must name the host OS so different hosts sharing a root do not share a store"
     );
 }
+
+#[cfg(unix)]
+struct BootstrapPinProject {
+    _temp: TempDir,
+    root: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl BootstrapPinProject {
+    fn new() -> Self {
+        let temp = TempDir::new().expect("failed to create bootstrap project root");
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).expect("create bootstrap project");
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root");
+        std::fs::copy(repo_root.join(".depos.cmake"), root.join(".depos.cmake"))
+            .expect("copy .depos.cmake into project");
+        std::fs::write(root.join("empty.cmake"), "# no dependencies\n").expect("write manifest");
+        std::fs::write(
+            root.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.21)\nproject(depos_bootstrap_pin_probe LANGUAGES NONE)\ninclude(\"${CMAKE_CURRENT_LIST_DIR}/.depos.cmake\")\ndepos_use(MANIFEST \"${CMAKE_CURRENT_SOURCE_DIR}/empty.cmake\")\n",
+        )
+        .expect("write project CMakeLists");
+        Self { _temp: temp, root }
+    }
+
+    fn pin(&self, version: &str) {
+        std::fs::write(
+            self.root.join("depos.project.cmake"),
+            format!(
+                "set(DEPOS_BOOTSTRAP_VERSION \"{version}\" CACHE STRING \"Pinned depos version\" FORCE)\n"
+            ),
+        )
+        .expect("write project defaults");
+    }
+
+    /// A fake `cargo install` that installs a depos wrapper reporting
+    /// `reported_version`, or the version cargo was asked for when `None`.
+    fn fake_cargo(&self, name: &str, reported_version: Option<&str>) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let cargo = self.root.join(format!("{name}-cargo"));
+        let reported = match reported_version {
+            Some(version) => version.to_string(),
+            None => "$version".to_string(),
+        };
+        std::fs::write(
+            &cargo,
+            format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> '{log}'
+root=""
+version=""
+while (($#)); do
+  case "$1" in
+    --root) root="$2"; shift 2 ;;
+    --version) version="$2"; shift 2 ;;
+    -j) shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$root/bin"
+cat > "$root/bin/depos" <<WRAPPER
+#!/usr/bin/env bash
+if [[ "\${{1:-}}" == "--version" ]]; then
+  echo "depos {reported}"
+  exit 0
+fi
+exec '{real}' "\$@"
+WRAPPER
+chmod +x "$root/bin/depos"
+"#,
+                log = self.cargo_log().display(),
+                reported = reported,
+                real = env!("CARGO_BIN_EXE_depos"),
+            ),
+        )
+        .expect("write fake cargo");
+        let mut permissions = std::fs::metadata(&cargo)
+            .expect("stat fake cargo")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&cargo, permissions).expect("chmod fake cargo");
+        cargo
+    }
+
+    fn cargo_log(&self) -> std::path::PathBuf {
+        self.root.join("cargo-invocations.log")
+    }
+
+    fn cargo_invocations(&self) -> usize {
+        std::fs::read_to_string(self.cargo_log())
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn configure(&self, cargo: &std::path::Path) -> (bool, String) {
+        let output = Command::new("cmake")
+            .arg("--fresh")
+            .arg("-S")
+            .arg(&self.root)
+            .arg("-B")
+            .arg(self.root.join("build"))
+            .arg("-DDEPOS_ALLOW_SYSTEM_EXECUTABLE=OFF")
+            .arg(format!("-DDEPOS_CARGO_EXECUTABLE={}", cargo.display()))
+            .output()
+            .expect("failed to run cmake");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+
+    fn bootstrapped_tool_version(&self) -> String {
+        let tools = self.root.join(".depos/.tool");
+        let host = std::fs::read_dir(&tools)
+            .expect("read bootstrapped tool root")
+            .next()
+            .expect("one bootstrapped host runtime")
+            .expect("tool entry")
+            .path();
+        let output = Command::new(host.join("bin/depos"))
+            .arg("--version")
+            .output()
+            .expect("run bootstrapped depos");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cmake_bootstrap_rebootstraps_a_project_local_tool_that_does_not_match_the_pin() {
+    let project = BootstrapPinProject::new();
+    let cargo = project.fake_cargo("honest", None);
+
+    project.pin("1.1.1");
+    let (ok, output) = project.configure(&cargo);
+    assert!(ok, "initial bootstrap failed: {output}");
+    assert_eq!(project.bootstrapped_tool_version(), "depos 1.1.1");
+    assert_eq!(project.cargo_invocations(), 1);
+
+    project.pin("9.9.9");
+    let (ok, output) = project.configure(&cargo);
+    assert!(ok, "re-bootstrap for the new pin failed: {output}");
+    assert!(
+        output.contains("depos: bootstrapping depos 9.9.9 locally with cargo install"),
+        "a pin change must re-bootstrap the project-local tool: {output}"
+    );
+    assert_eq!(project.cargo_invocations(), 2);
+    assert_eq!(project.bootstrapped_tool_version(), "depos 9.9.9");
+}
+
+#[cfg(unix)]
+#[test]
+fn cmake_bootstrap_fails_closed_when_the_installed_tool_reports_another_version() {
+    let project = BootstrapPinProject::new();
+    project.pin("9.9.9");
+    let cargo = project.fake_cargo("mismatched", Some("0.5.7"));
+
+    let (ok, output) = project.configure(&cargo);
+    assert!(
+        !ok,
+        "a bootstrapped depos that does not report the pinned version must be rejected: {output}"
+    );
+    assert!(
+        output
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("does not match the pinned DEPOS_BOOTSTRAP_VERSION 9.9.9"),
+        "{output}"
+    );
+}

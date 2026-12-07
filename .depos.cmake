@@ -485,7 +485,14 @@ function(_depos_load_state out_mode out_executable out_root out_namespace out_ve
   set(${out_host_runtime} "${DEPOS_STATE_HOST_RUNTIME}" PARENT_SCOPE)
 endfunction()
 
+# Probes a depos runtime. An optional fourth argument names the exact version
+# the runtime must report; project-local bootstrap runtimes must match the
+# pinned DEPOS_BOOTSTRAP_VERSION exactly.
 function(_depos_probe_runtime out_valid out_reason executable)
+  set(_depos_expected_version "")
+  if (ARGC GREATER 3)
+    set(_depos_expected_version "${ARGV3}")
+  endif()
   if (NOT EXISTS "${executable}" OR IS_DIRECTORY "${executable}")
     set(${out_valid} FALSE PARENT_SCOPE)
     set(${out_reason} "runtime does not exist: ${executable}" PARENT_SCOPE)
@@ -508,6 +515,12 @@ function(_depos_probe_runtime out_valid out_reason executable)
   if (NOT "${_depos_probe_stdout}" MATCHES "^depos [0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$")
     set(${out_valid} FALSE PARENT_SCOPE)
     set(${out_reason} "command '${executable} --version' did not report a Depos semantic version: '${_depos_probe_stdout}'" PARENT_SCOPE)
+    return()
+  endif()
+  if (NOT "${_depos_expected_version}" STREQUAL ""
+      AND NOT "${_depos_probe_stdout}" STREQUAL "depos ${_depos_expected_version}")
+    set(${out_valid} FALSE PARENT_SCOPE)
+    set(${out_reason} "command '${executable} --version' reported '${_depos_probe_stdout}', which does not match the pinned DEPOS_BOOTSTRAP_VERSION ${_depos_expected_version}" PARENT_SCOPE)
     return()
   endif()
   set(${out_valid} TRUE PARENT_SCOPE)
@@ -591,7 +604,12 @@ function(_depos_bootstrap_with_cargo out_var)
   if (NOT EXISTS "${_depos_bootstrap_binary}")
     message(FATAL_ERROR "cargo install completed but did not produce ${_depos_bootstrap_binary}")
   endif()
-  _depos_probe_runtime(_depos_bootstrap_valid _depos_bootstrap_reason "${_depos_bootstrap_binary}")
+  _depos_probe_runtime(
+    _depos_bootstrap_valid
+    _depos_bootstrap_reason
+    "${_depos_bootstrap_binary}"
+    "${DEPOS_BOOTSTRAP_VERSION}"
+  )
   if (NOT _depos_bootstrap_valid)
     message(FATAL_ERROR "cargo install produced an unusable depos runtime: ${_depos_bootstrap_reason}")
   endif()
@@ -672,7 +690,12 @@ function(_depos_resolve_runtime out_executable out_root out_local_mode out_names
       AND "${_depos_state_version}" STREQUAL "${DEPOS_BOOTSTRAP_VERSION}"
       AND "${_depos_state_root}" STREQUAL "${_depos_requested_local_root}"
       AND "${_depos_state_host_runtime}" STREQUAL "${_depos_current_host_runtime}")
-    _depos_probe_runtime(_depos_state_valid _depos_state_reason "${_depos_state_executable}")
+    _depos_probe_runtime(
+      _depos_state_valid
+      _depos_state_reason
+      "${_depos_state_executable}"
+      "${DEPOS_BOOTSTRAP_VERSION}"
+    )
     if (NOT _depos_state_valid)
       _depos_status("ignoring unusable cached runtime state: ${_depos_state_reason}")
     else()
@@ -692,7 +715,12 @@ function(_depos_resolve_runtime out_executable out_root out_local_mode out_names
   endif()
 
   _depos_bootstrap_binary_path(_depos_bootstrap_binary)
-  _depos_probe_runtime(_depos_bootstrap_valid _depos_bootstrap_reason "${_depos_bootstrap_binary}")
+  _depos_probe_runtime(
+    _depos_bootstrap_valid
+    _depos_bootstrap_reason
+    "${_depos_bootstrap_binary}"
+    "${DEPOS_BOOTSTRAP_VERSION}"
+  )
   if (_depos_bootstrap_valid)
     _depos_effective_root(_depos_root TRUE)
     _depos_visible_namespace(_depos_namespace TRUE)

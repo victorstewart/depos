@@ -4135,6 +4135,60 @@ fn cmake_bootstrap_reads_repo_local_project_defaults() {
     let state = fs::read_to_string(project_root.join(cmake_host_state_relative_path()))
         .expect("read bootstrapped project state");
     assert!(state.contains("DEPOS_STATE_VERSION [==[9.9.9]==]"));
+    let tool_version = Command::new(project_root.join(cmake_host_tool_relative_path()))
+        .arg("--version")
+        .output()
+        .expect("run bootstrapped depos");
+    assert_eq!(
+        String::from_utf8_lossy(&tool_version.stdout),
+        "depos 9.9.9\n"
+    );
+
+    // A cargo install that yields a depos reporting any other version than the
+    // pin must fail closed instead of being recorded as the pinned runtime.
+    fs::remove_dir_all(project_root.join(".depos/.tool")).expect("remove bootstrapped tool");
+    fs::remove_file(project_root.join(cmake_host_state_relative_path()))
+        .expect("remove bootstrapped state");
+    let mismatched_cargo_dir = create_fake_cargo_dir_installing_this_checkout(
+        &sandbox,
+        "fake-cargo/project-defaults-mismatch",
+        "9.9.9",
+    );
+    let mismatched = Command::new(resolve_tool("cmake"))
+        .arg("--fresh")
+        .arg("-S")
+        .arg(&project_root)
+        .arg("-B")
+        .arg(&build_dir)
+        .arg("-DDEPOS_ALLOW_SYSTEM_EXECUTABLE=OFF")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                mismatched_cargo_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("spawn cmake");
+    let mismatched_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&mismatched.stdout),
+        String::from_utf8_lossy(&mismatched.stderr)
+    );
+    assert!(
+        !mismatched.status.success(),
+        "a depos {} runtime must not satisfy the 9.9.9 pin: {mismatched_output}",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(
+        mismatched_output
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("does not match the pinned DEPOS_BOOTSTRAP_VERSION 9.9.9"),
+        "{mismatched_output}"
+    );
 }
 
 fn cmake_host_runtime() -> String {
@@ -4245,16 +4299,47 @@ fn create_fake_cargo_dir(sandbox: &Sandbox, relative: &str) -> PathBuf {
     create_fake_cargo_dir_with_version(sandbox, relative, env!("CARGO_PKG_VERSION"))
 }
 
+/// A fake `cargo install` for `version` whose installed depos reports that
+/// version, as a real `cargo install --version <version>` would.
 fn create_fake_cargo_dir_with_version(sandbox: &Sandbox, relative: &str, version: &str) -> PathBuf {
+    let install = if version == env!("CARGO_PKG_VERSION") {
+        format!("cp '{}' \"$root/bin/depos\"\n", env!("CARGO_BIN_EXE_depos"))
+    } else {
+        format!(
+            "cat > \"$root/bin/depos\" <<'WRAPPER'\n#!/usr/bin/env bash\nif [[ \"${{1:-}}\" == \"--version\" ]]; then\n  echo \"depos {}\"\n  exit 0\nfi\nexec '{}' \"$@\"\nWRAPPER\nchmod +x \"$root/bin/depos\"\n",
+            version,
+            env!("CARGO_BIN_EXE_depos")
+        )
+    };
+    create_fake_cargo_dir_with_install(sandbox, relative, version, &install)
+}
+
+/// A fake `cargo install` for `version` that installs this checkout's depos
+/// regardless of the requested version.
+fn create_fake_cargo_dir_installing_this_checkout(
+    sandbox: &Sandbox,
+    relative: &str,
+    version: &str,
+) -> PathBuf {
+    let install = format!("cp '{}' \"$root/bin/depos\"\n", env!("CARGO_BIN_EXE_depos"));
+    create_fake_cargo_dir_with_install(sandbox, relative, version, &install)
+}
+
+fn create_fake_cargo_dir_with_install(
+    sandbox: &Sandbox,
+    relative: &str,
+    version: &str,
+    install: &str,
+) -> PathBuf {
     let dir = sandbox.depos_root().join(relative);
     fs::create_dir_all(&dir).expect("create fake cargo dir");
     let cargo = dir.join("cargo");
     fs::write(
         &cargo,
         format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\n\nif [[ \"${{1:-}}\" != \"install\" ]]; then\n  echo \"unexpected cargo invocation: $*\" >&2\n  exit 1\nfi\n\nroot=\"\"\nversion=\"\"\ncrate=\"\"\nwhile (($#)); do\n  case \"$1\" in\n    install|--locked|--force)\n      shift\n      ;;\n    --root)\n      root=\"$2\"\n      shift 2\n      ;;\n    --version)\n      version=\"$2\"\n      shift 2\n      ;;\n    -j)\n      shift 2\n      ;;\n    depos)\n      crate=\"$1\"\n      shift\n      ;;\n    *)\n      echo \"unexpected cargo argument: $1\" >&2\n      exit 1\n      ;;\n  esac\ndone\n\ntest -n \"$root\"\ntest \"$version\" = \"{}\"\ntest \"$crate\" = \"depos\"\nmkdir -p \"$root/bin\"\ncp '{}' \"$root/bin/depos\"\n",
+            "#!/usr/bin/env bash\nset -euo pipefail\n\nif [[ \"${{1:-}}\" != \"install\" ]]; then\n  echo \"unexpected cargo invocation: $*\" >&2\n  exit 1\nfi\n\nroot=\"\"\nversion=\"\"\ncrate=\"\"\nwhile (($#)); do\n  case \"$1\" in\n    install|--locked|--force)\n      shift\n      ;;\n    --root)\n      root=\"$2\"\n      shift 2\n      ;;\n    --version)\n      version=\"$2\"\n      shift 2\n      ;;\n    -j)\n      shift 2\n      ;;\n    depos)\n      crate=\"$1\"\n      shift\n      ;;\n    *)\n      echo \"unexpected cargo argument: $1\" >&2\n      exit 1\n      ;;\n  esac\ndone\n\ntest -n \"$root\"\ntest \"$version\" = \"{}\"\ntest \"$crate\" = \"depos\"\nmkdir -p \"$root/bin\"\n{}",
             version,
-            env!("CARGO_BIN_EXE_depos")
+            install
         ),
     )
     .expect("write fake cargo");

@@ -38,6 +38,18 @@ add_custom_command(
 add_custom_target(depos ALL DEPENDS "${DEPOS_CLI_OUTPUT_BINARY}")
 
 if (BUILD_TESTING)
+  # The bootstrap smoke tests install this checkout's CLI through a fake
+  # `cargo install`, so they pin the version that CLI reports: project-local
+  # bootstrap runtimes must match DEPOS_BOOTSTRAP_VERSION exactly.
+  file(
+    STRINGS "${DEPOS_CLI_SOURCE_DIR}/Cargo.toml" DEPOS_TEST_CLI_VERSION_LINE
+    REGEX "^version = \"[^\"]+\"$"
+    LIMIT_COUNT 1
+  )
+  string(REGEX REPLACE "^version = \"([^\"]+)\"$" "\\1" DEPOS_TEST_CLI_VERSION "${DEPOS_TEST_CLI_VERSION_LINE}")
+  if (DEPOS_TEST_CLI_VERSION STREQUAL "")
+    message(FATAL_ERROR "Unable to read the depos CLI version from ${DEPOS_CLI_SOURCE_DIR}/Cargo.toml")
+  endif()
   set(DEPOS_TEST_TOOLS_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-tools")
   set(DEPOS_TEST_FAKE_CARGO_DIR "${DEPOS_TEST_TOOLS_DIR}/fake-cargo")
   file(MAKE_DIRECTORY "${DEPOS_TEST_FAKE_CARGO_DIR}")
@@ -84,7 +96,7 @@ exit /b 1
 
 :after
 if "%root%"=="" exit /b 1
-if not "%version%"=="]=] "${DEPOS_BOOTSTRAP_VERSION}" [=[" exit /b 1
+if not "%version%"=="]=] "${DEPOS_TEST_CLI_VERSION}" [=[" exit /b 1
 if not "%crate%"=="depos" exit /b 1
 if not exist "%root%\\bin" mkdir "%root%\\bin"
 copy /Y "]=] "${DEPOS_TEST_FAKE_CARGO_SOURCE_BINARY}" [=[" "%root%\\bin\\depos.exe" >NUL
@@ -131,7 +143,7 @@ while (($#)); do
 done
 
 test -n "$root"
-test "$version" = "]=] "${DEPOS_BOOTSTRAP_VERSION}" [=["
+test "$version" = "]=] "${DEPOS_TEST_CLI_VERSION}" [=["
 test "$crate" = "depos"
 mkdir -p "$root/bin"
 source_binary="${DEPOS_TEST_FAKE_CARGO_SOURCE_BINARY:-]=] "${DEPOS_CLI_OUTPUT_BINARY}" [=[}"
@@ -211,6 +223,7 @@ exec "]=] "${DEPOS_CLI_OUTPUT_BINARY}" [=[" "$@"
       -DDEPOS_BOOTSTRAP_DIR=${DEPOS_SMOKE_BOOTSTRAP_BINARY_DIR}/.depos
       -DDEPOS_ALLOW_SYSTEM_EXECUTABLE=OFF
       -DDEPOS_CARGO_EXECUTABLE=${DEPOS_TEST_FAKE_CARGO}
+      -DDEPOS_BOOTSTRAP_VERSION=${DEPOS_TEST_CLI_VERSION}
   )
   if (NOT WIN32)
     set_tests_properties(
@@ -265,6 +278,7 @@ exec "]=] "${DEPOS_CLI_OUTPUT_BINARY}" [=[" "$@"
       -DDEPOS_BOOTSTRAP_DIR=${DEPOS_SMOKE_STALE_RUNTIME_BOOTSTRAP_DIR}
       -DDEPOS_ALLOW_SYSTEM_EXECUTABLE=OFF
       -DDEPOS_CARGO_EXECUTABLE=${DEPOS_TEST_FAKE_CARGO}
+      -DDEPOS_BOOTSTRAP_VERSION=${DEPOS_TEST_CLI_VERSION}
   )
   set_tests_properties(
     depos-cmake-stale-local-runtime-is-rebuilt
@@ -307,6 +321,7 @@ exec "]=] "${DEPOS_CLI_OUTPUT_BINARY}" [=[" "$@"
       -DDEPOS_ROOT=${DEPOS_SMOKE_BOOTSTRAP_ROOT_OVERRIDE_BINARY_DIR}/depos-root
       -DDEPOS_ALLOW_SYSTEM_EXECUTABLE=OFF
       -DDEPOS_CARGO_EXECUTABLE=${DEPOS_TEST_FAKE_CARGO}
+      -DDEPOS_BOOTSTRAP_VERSION=${DEPOS_TEST_CLI_VERSION}
   )
   set_tests_properties(
     depos-cmake-bootstrap-root-override-configure
