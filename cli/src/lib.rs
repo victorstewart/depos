@@ -1610,6 +1610,10 @@ fn materialize_local_package(
         ));
     }
 
+    // The store is rebuilt in place. Invalidate the recorded materialization
+    // first so a rebuild that stops partway can never leave a mixed store that
+    // a later run with the previous inputs accepts as current.
+    remove_materialization_state(depos_root, spec, variant)?;
     prepare_package_source(&resolved_source.preparation, &mut log)?;
     let source_root = resolve_source_root(&resolved_source.source_root, spec)?;
     write_source_provenance(depos_root, spec, &resolved_source.provenance)?;
@@ -7047,6 +7051,26 @@ fn write_materialization_state(
         build_key
     );
     fs::write(&path, contents).with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn remove_materialization_state(
+    depos_root: &Path,
+    spec: &PackageSpec,
+    variant: &str,
+) -> Result<()> {
+    let path = materialization_state_path(
+        depos_root,
+        &spec.name,
+        &spec.namespace,
+        &spec.version,
+        variant,
+    );
+    remove_existing_path(&path).with_context(|| {
+        format!(
+            "failed to invalidate materialization state {}",
+            path.display()
+        )
+    })
 }
 
 fn read_materialization_state(

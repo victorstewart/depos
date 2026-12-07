@@ -316,6 +316,63 @@ fn sync_accepts_an_uppercase_sha256_for_a_url_source() {
         .is_file());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn interrupted_rebuild_is_not_treated_as_current_after_inputs_revert() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let package_name = "interrupted_demo";
+    let source = |version: &str| {
+        sandbox.create_source_archive(
+            "upstreams/interrupted_demo",
+            &[
+                ("include/interrupted_demo/a.h", &format!("// {version}\n")),
+                ("include/interrupted_demo/z/f.h", &format!("// {version}\n")),
+            ],
+        )
+    };
+    let archive = source("v1");
+    let v1_archive = fs::read(&archive).expect("read v1 archive");
+    let depofile = format!(
+        "NAME {package_name}\nVERSION 1.0.0\nSYSTEM_LIBS NEVER\nSOURCE URL {}\nTARGET {package_name}::{package_name} INTERFACE include\n",
+        portable_file_url(&archive)
+    );
+    let store_file = |relative: &str| {
+        sandbox.package_store_path(package_name, RELEASE_NAMESPACE, "1.0.0", relative)
+    };
+    let read_store = |relative: &str| fs::read_to_string(store_file(relative)).expect("read store");
+
+    sync_with_depofile(&sandbox, package_name, &depofile).expect("initial sync");
+    assert_eq!(read_store("include/interrupted_demo/a.h"), "// v1\n");
+
+    // Change the inputs and make the store copy fail after it has already
+    // replaced a.h but before it can replace z/f.h.
+    source("v2");
+    let locked_dir = store_file("include/interrupted_demo/z");
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555))
+        .expect("make store subdirectory read-only");
+    let interrupted = sync_with_depofile(&sandbox, package_name, &depofile);
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore store subdirectory permissions");
+    assert!(
+        interrupted.is_err(),
+        "the store copy was expected to fail partway"
+    );
+    assert_eq!(
+        read_store("include/interrupted_demo/a.h"),
+        "// v2\n",
+        "the interrupted copy should have updated part of the store"
+    );
+
+    // Revert the inputs to the last completed build. The mixed store must be
+    // rebuilt instead of being reported as the v1 materialization.
+    fs::write(&archive, &v1_archive).expect("restore v1 archive");
+    sync_with_depofile(&sandbox, package_name, &depofile).expect("sync after reverting inputs");
+    assert_eq!(read_store("include/interrupted_demo/a.h"), "// v1\n");
+    assert_eq!(read_store("include/interrupted_demo/z/f.h"), "// v1\n");
+}
+
 #[test]
 fn sync_extracts_exact_multi_root_db_zip_url_source() {
     let sandbox = Sandbox::new();
