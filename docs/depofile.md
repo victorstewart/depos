@@ -22,6 +22,7 @@ That is enough for a header-only dependency: name, version, source, and exported
 - `SOURCE_VARIANT <os> <build_arch> URL <url> SHA256 <sha256>`: select one pinned URL source for the effective build OS/architecture (`linux`, `macos`, or `windows`); variants cannot be mixed with `SOURCE`
 - `SOURCE_SUBDIR <path>`: build from a subdirectory inside the fetched source tree
 - `DEPENDS <name> VERSION <version>`: consume another package
+- `ARTIFACT <path>`: publish a confined file, symlink, or directory tree; directory leaves are tracked as exports and escaping symlinks are rejected
 
 ## Publishing A Library
 

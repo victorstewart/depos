@@ -313,7 +313,9 @@ struct SourceVariant {
 fn normalize_source_variant_os(value: &str) -> Result<String> {
     match value {
         "linux" | "macos" | "windows" => Ok(value.to_string()),
-        _ => bail!("unsupported SOURCE_VARIANT OS '{value}'; expected linux, macos, or windows"),
+        _ => bail!(
+            "unsupported SOURCE_VARIANT OS '{value}'; expected linux, macos, or windows"
+        ),
     }
 }
 
@@ -1279,10 +1281,10 @@ fn ensure_builtin_package_roots(
             continue;
         }
         let package_root = package_store_root_for_selected(depos_root, variant, package);
-        if package_exports_present(&package.spec, &package_root)? {
+        if package_exports_present(&package.spec, &package_root, None)? {
             continue;
         }
-        if !package_exports_present(&package.spec, &legacy_root)? {
+        if !package_exports_present(&package.spec, &legacy_root, None)? {
             continue;
         }
         migrate_builtin_from_legacy(&legacy_root, &package_root, &package.spec)?;
@@ -1343,17 +1345,17 @@ fn seed_builtin_package_roots(
             continue;
         }
         let package_root = package_store_root(depos_root, variant, &package.spec);
-        if package_exports_present(&package.spec, &package_root)? {
+        if package_exports_present(&package.spec, &package_root, None)? {
             continue;
         }
-        if !package_exports_present(&package.spec, &variant_root)? {
+        if !package_exports_present(&package.spec, &variant_root, None)? {
             continue;
         }
         fs::create_dir_all(&package_root)
             .with_context(|| format!("failed to create {}", package_root.display()))?;
         let mut log = String::new();
         for artifact in &package.spec.artifacts {
-            copy_export_path(&variant_root, &package_root, artifact, false, &mut log)?;
+            copy_export_path(&variant_root, &package_root, artifact, true, &mut log)?;
         }
         for target in &package.spec.targets {
             for include_dir in &target.include_dirs {
@@ -1498,7 +1500,7 @@ fn materialize_local_package(
         &build_key,
     )?;
 
-    if !package_exports_present(spec, store_root)? {
+    if !package_exports_present(spec, store_root, Some(&exported_paths))? {
         let message = format!(
             "materialization completed but declared exports are still missing under {}",
             store_root.display()
@@ -1772,7 +1774,7 @@ fn rootless_runtime_failure_allows_system_fallback(error: &str, execution_log: &
         || combined.contains("permission denied")
         || combined.contains("not permitted");
     // This function is reached only for the auto-selected rootless backend and
-    // only BUILD_ROOT SYSTEM may use the host-staged fallback.  Linux reports
+    // only BUILD_ROOT SYSTEM may use the host-staged fallback. Linux reports
     // virtiofs/overlay incompatibility as a generic mount EINVAL, so the
     // observable contract is the namespace-mount marker plus "wrong fs type".
     let unsupported_namespace_filesystem = combined.contains("wrong fs type");
@@ -5544,7 +5546,7 @@ fn resolve_declared_export_sources(
 ) -> Result<Vec<ResolvedExportSource>> {
     let mut resolved = Vec::new();
     for artifact in &spec.artifacts {
-        resolved.push(resolve_declared_export_source(candidates, artifact, false)?);
+        resolved.push(resolve_declared_export_source(candidates, artifact, true)?);
     }
     for target in &spec.targets {
         for include_dir in &target.include_dirs {
@@ -6380,10 +6382,21 @@ fn find_executable_in_path(executable: &str) -> Option<PathBuf> {
     None
 }
 
-fn package_exports_present(spec: &PackageSpec, store_root: &Path) -> Result<bool> {
+fn package_exports_present(
+    spec: &PackageSpec,
+    store_root: &Path,
+    tracked_paths: Option<&[PathBuf]>,
+) -> Result<bool> {
     for relative_path in spec.required_paths() {
         if !path_exists_or_symlink(&store_root.join(relative_path))? {
             return Ok(false);
+        }
+    }
+    if let Some(tracked_paths) = tracked_paths {
+        for relative_path in tracked_paths {
+            if !path_exists_or_symlink(&store_root.join(relative_path))? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -6501,7 +6514,9 @@ fn materialization_is_current(
     let (Some(previous_state), Some(previous_exports)) = (previous_state, previous_exports) else {
         return Ok(false);
     };
-    if !store_root.exists() || !package_exports_present(spec, store_root)? {
+    if !store_root.exists()
+        || !package_exports_present(spec, store_root, Some(&previous_exports.paths))?
+    {
         return Ok(false);
     }
     let canonical_store_root = canonical_path(store_root)?;
@@ -11393,6 +11408,122 @@ mod runtime_executable_tests {
         }
         ensure_scoped_external_prefix(&external_scoped, Some(&home), "cmake")
             .expect("accept dedicated external tool prefix");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod artifact_directory_export_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn artifact_directory_spec(root: &Path) -> PackageSpec {
+        let depofile = root.join("directory-export.DepoFile");
+        fs::write(&depofile, "NAME demo\nVERSION 1\nARTIFACT lib\n")
+            .expect("write directory export DepoFile");
+        parse_depofile(&depofile).expect("parse directory export DepoFile")
+    }
+
+    #[test]
+    fn artifact_directory_exports_track_every_copied_leaf() {
+        let temp = tempfile::tempdir().expect("create artifact directory fixture root");
+        let depos_root = temp.path().join("depos");
+        let source_root = temp.path().join("prefix");
+        let store_root = temp.path().join("store");
+        fs::create_dir_all(source_root.join("lib/rustlib"))
+            .expect("create artifact directory tree");
+        fs::create_dir_all(&depos_root).expect("create Depos root");
+        fs::create_dir_all(&store_root).expect("create store root");
+        fs::write(source_root.join("lib/librustc_driver.so"), b"driver")
+            .expect("write driver fixture");
+        fs::write(source_root.join("lib/rustlib/libstd.so"), b"std")
+            .expect("write std fixture");
+        let spec = artifact_directory_spec(temp.path());
+
+        let copied = copy_declared_exports_from_candidates(
+            &depos_root,
+            &[ExportCandidateRoot {
+                label: "prefix",
+                root: &source_root,
+            }],
+            &store_root,
+            &spec,
+            &mut String::new(),
+        )
+        .expect("copy artifact directory tree");
+        assert_eq!(
+            copied,
+            vec![
+                PathBuf::from("lib/librustc_driver.so"),
+                PathBuf::from("lib/rustlib/libstd.so"),
+            ]
+        );
+        assert!(package_exports_present(&spec, &store_root, Some(&copied)).unwrap());
+        let state = MaterializationState {
+            store_root: canonical_path(&store_root).expect("canonicalize store root"),
+            depofile_hash: "depofile".to_string(),
+            build_key: "build".to_string(),
+        };
+        let exports = ExportManifest {
+            store_root: canonical_path(&store_root).expect("canonicalize store root"),
+            paths: copied.clone(),
+        };
+        assert!(
+            materialization_is_current(
+                Some(&state),
+                Some(&exports),
+                &store_root,
+                "depofile",
+                "build",
+                &spec,
+            )
+            .unwrap()
+        );
+
+        fs::remove_file(store_root.join("lib/rustlib/libstd.so"))
+            .expect("remove tracked artifact leaf");
+        assert!(!package_exports_present(&spec, &store_root, Some(&copied)).unwrap());
+        assert!(
+            !materialization_is_current(
+                Some(&state),
+                Some(&exports),
+                &store_root,
+                "depofile",
+                "build",
+                &spec,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn artifact_directory_exports_reject_symlink_escape() {
+        let temp = tempfile::tempdir().expect("create artifact symlink fixture root");
+        let depos_root = temp.path().join("depos");
+        let source_root = temp.path().join("prefix");
+        let store_root = temp.path().join("store");
+        let external = temp.path().join("external");
+        fs::create_dir_all(source_root.join("lib")).expect("create artifact directory");
+        fs::create_dir_all(&depos_root).expect("create Depos root");
+        fs::create_dir_all(&store_root).expect("create store root");
+        fs::create_dir_all(&external).expect("create external root");
+        fs::write(external.join("driver"), b"external").expect("write external fixture");
+        symlink(external.join("driver"), source_root.join("lib/librustc_driver.so"))
+            .expect("create escaping artifact symlink");
+        let spec = artifact_directory_spec(temp.path());
+
+        assert!(copy_declared_exports_from_candidates(
+            &depos_root,
+            &[ExportCandidateRoot {
+                label: "prefix",
+                root: &source_root,
+            }],
+            &store_root,
+            &spec,
+            &mut String::new(),
+        )
+        .is_err());
+        assert!(!path_exists_or_symlink(&store_root.join("lib/librustc_driver.so")).unwrap());
+        assert_eq!(fs::read(external.join("driver")).unwrap(), b"external");
     }
 }
 
