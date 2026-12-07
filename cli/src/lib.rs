@@ -3216,7 +3216,12 @@ fn build_portable_command_environment(
         env.push(("RUSTUP_HOME".to_string(), display_path(&rustup_home)));
     }
     if !dependency_roots.is_empty() {
-        env.push(("CMAKE_PREFIX_PATH".to_string(), dependency_roots.join(";")));
+        // CMake reads this environment variable as a host path list, unlike the
+        // `;`-separated CMAKE_PREFIX_PATH cache variable.
+        env.push((
+            "CMAKE_PREFIX_PATH".to_string(),
+            join_host_path_list(&dependency_roots),
+        ));
         let pkg_config_dirs = dependency_roots
             .iter()
             .flat_map(|root| {
@@ -3995,7 +4000,8 @@ fn build_command_environment(
         ));
     }
     if !dependency_roots.is_empty() {
-        env.push(("CMAKE_PREFIX_PATH".to_string(), dependency_roots.join(";")));
+        // CMake reads this environment variable as a host path list.
+        env.push(("CMAKE_PREFIX_PATH".to_string(), dependency_roots.join(":")));
         let pkg_config_dirs = dependency_roots
             .iter()
             .flat_map(|root| {
