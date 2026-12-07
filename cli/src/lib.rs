@@ -313,9 +313,7 @@ struct SourceVariant {
 fn normalize_source_variant_os(value: &str) -> Result<String> {
     match value {
         "linux" | "macos" | "windows" => Ok(value.to_string()),
-        _ => bail!(
-            "unsupported SOURCE_VARIANT OS '{value}'; expected linux, macos, or windows"
-        ),
+        _ => bail!("unsupported SOURCE_VARIANT OS '{value}'; expected linux, macos, or windows"),
     }
 }
 
@@ -11435,8 +11433,7 @@ mod artifact_directory_export_tests {
         fs::create_dir_all(&store_root).expect("create store root");
         fs::write(source_root.join("lib/librustc_driver.so"), b"driver")
             .expect("write driver fixture");
-        fs::write(source_root.join("lib/rustlib/libstd.so"), b"std")
-            .expect("write std fixture");
+        fs::write(source_root.join("lib/rustlib/libstd.so"), b"std").expect("write std fixture");
         let spec = artifact_directory_spec(temp.path());
 
         let copied = copy_declared_exports_from_candidates(
@@ -11467,32 +11464,28 @@ mod artifact_directory_export_tests {
             store_root: canonical_path(&store_root).expect("canonicalize store root"),
             paths: copied.clone(),
         };
-        assert!(
-            materialization_is_current(
-                Some(&state),
-                Some(&exports),
-                &store_root,
-                "depofile",
-                "build",
-                &spec,
-            )
-            .unwrap()
-        );
+        assert!(materialization_is_current(
+            Some(&state),
+            Some(&exports),
+            &store_root,
+            "depofile",
+            "build",
+            &spec,
+        )
+        .unwrap());
 
         fs::remove_file(store_root.join("lib/rustlib/libstd.so"))
             .expect("remove tracked artifact leaf");
         assert!(!package_exports_present(&spec, &store_root, Some(&copied)).unwrap());
-        assert!(
-            !materialization_is_current(
-                Some(&state),
-                Some(&exports),
-                &store_root,
-                "depofile",
-                "build",
-                &spec,
-            )
-            .unwrap()
-        );
+        assert!(!materialization_is_current(
+            Some(&state),
+            Some(&exports),
+            &store_root,
+            "depofile",
+            "build",
+            &spec,
+        )
+        .unwrap());
     }
 
     #[test]
@@ -11507,8 +11500,11 @@ mod artifact_directory_export_tests {
         fs::create_dir_all(&store_root).expect("create store root");
         fs::create_dir_all(&external).expect("create external root");
         fs::write(external.join("driver"), b"external").expect("write external fixture");
-        symlink(external.join("driver"), source_root.join("lib/librustc_driver.so"))
-            .expect("create escaping artifact symlink");
+        symlink(
+            external.join("driver"),
+            source_root.join("lib/librustc_driver.so"),
+        )
+        .expect("create escaping artifact symlink");
         let spec = artifact_directory_spec(temp.path());
 
         assert!(copy_declared_exports_from_candidates(
