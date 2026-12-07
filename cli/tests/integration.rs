@@ -16,7 +16,6 @@ use std::os::unix::fs::symlink;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 use tempfile::TempDir;
 
 const RELEASE_NAMESPACE: &str = "release";
@@ -1565,7 +1564,7 @@ fn sync_materializes_independent_local_packages_in_parallel() {
         sandbox.write(
             &format!("depofiles/local/{name}/release/1.0.0/main.DepoFile"),
             &format!(
-                "NAME {name}\nVERSION 1.0.0\nSYSTEM_LIBS NEVER\nTARGET {name}::{name} INTERFACE include\nSOURCE GIT {} HEAD\nBUILD_SYSTEM MANUAL\nMANUAL_INSTALL_SH <<'EOF'\nsleep 2\nmkdir -p \"${{DEPO_PREFIX}}/include/{name}\" && cp \"${{DEPO_SOURCE_DIR}}/payload/{name}.h\" \"${{DEPO_PREFIX}}/include/{name}/{name}.h\"\nEOF\n",
+                "NAME {name}\nVERSION 1.0.0\nSYSTEM_LIBS NEVER\nTARGET {name}::{name} INTERFACE include\nSOURCE GIT {} HEAD\nBUILD_SYSTEM MANUAL\nMANUAL_INSTALL_SH <<'EOF'\nstart=$(date +%s%N)\nsleep 2\nmkdir -p \"${{DEPO_PREFIX}}/include/{name}\" && cp \"${{DEPO_SOURCE_DIR}}/payload/{name}.h\" \"${{DEPO_PREFIX}}/include/{name}/{name}.h\"\nprintf '%s %s\\n' \"$start\" \"$(date +%s%N)\" > \"${{DEPO_PREFIX}}/include/{name}/install.window\"\nEOF\n",
                 upstream.display()
             ),
         );
@@ -1575,19 +1574,40 @@ fn sync_materializes_independent_local_packages_in_parallel() {
         "depos_require(alpha_parallel VERSION 1.0.0)\ndepos_require(beta_parallel VERSION 1.0.0)\ndepos_require(gamma_parallel VERSION 1.0.0)\n",
     );
 
-    let started = Instant::now();
     sync_registry(&SyncOptions {
         depos_root: sandbox.depos_root(),
         manifest: sandbox.depos_root().join("manifests/parallel_locals.cmake"),
         executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_depos"))),
     })
     .expect("sync should materialize independent local packages in parallel");
-    let elapsed = started.elapsed();
 
+    // Prove parallelism from the install scripts' own start/end times, not from
+    // wall-clock totals: per-package sandbox setup cost varies by host, so a
+    // total-duration bound passes or fails with machine speed. Overlapping
+    // windows hold only if every install ran at the same time.
+    let mut windows = Vec::new();
+    for name in ["alpha_parallel", "beta_parallel", "gamma_parallel"] {
+        let text = fs::read_to_string(sandbox.package_store_path(
+            name,
+            RELEASE_NAMESPACE,
+            "1.0.0",
+            &format!("include/{name}/install.window"),
+        ))
+        .expect("read install window");
+        let mut fields = text.split_whitespace().map(|field| {
+            field
+                .parse::<u128>()
+                .expect("install window holds nanosecond timestamps")
+        });
+        let (start, end) = (fields.next().unwrap(), fields.next().unwrap());
+        assert!(end > start, "install window must not be empty");
+        windows.push((name, start, end));
+    }
+    let latest_start = windows.iter().map(|window| window.1).max().unwrap();
+    let earliest_end = windows.iter().map(|window| window.2).min().unwrap();
     assert!(
-        elapsed.as_secs_f32() < 5.0,
-        "expected parallel local materialization, elapsed {:?}",
-        elapsed
+        latest_start < earliest_end,
+        "expected every independent local install to overlap, windows {windows:?}"
     );
     for name in ["alpha_parallel", "beta_parallel", "gamma_parallel"] {
         assert!(sandbox
