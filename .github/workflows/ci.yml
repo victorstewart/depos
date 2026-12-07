@@ -33,7 +33,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cargo rustc cmake meson ninja-build qemu-user-binfmt umoci
+          sudo apt-get install -y cargo rustc cmake meson ninja-build qemu-user-binfmt skopeo umoci
           # Ubuntu's qemu-user binaries are static. Metalor 0.3.2 looks them up by their older names.
           qemu_bin="$RUNNER_TEMP/depos-qemu-bin"
           mkdir -p "$qemu_bin"
