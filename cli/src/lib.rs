@@ -685,6 +685,79 @@ pub struct StatusOptions {
     pub refresh: bool,
 }
 
+/// An exclusive advisory lock held for the lifetime of the value. The lock is
+/// released when the underlying file handle is closed on drop.
+#[derive(Debug)]
+struct AdvisoryLock {
+    _file: Option<fs::File>,
+}
+
+fn depos_lock_root(depos_root: &Path) -> PathBuf {
+    depos_root.join(".run").join("locks")
+}
+
+/// Serializes every operation that mutates shared root state: the embedded
+/// DepoFile catalog, the source download cache, store materializations,
+/// registry outputs and package metadata. Syncs that ran concurrently against
+/// one root used to clobber each other's catalog, sources and build trees.
+fn lock_depos_root(depos_root: &Path) -> Result<AdvisoryLock> {
+    acquire_exclusive_lock(
+        &depos_lock_root(depos_root).join("root.lock"),
+        &format!("depos root {}", depos_root.display()),
+    )
+}
+
+/// Serializes materialization of one package in one store variant.
+fn lock_package_variant(
+    depos_root: &Path,
+    variant: &str,
+    spec: &PackageSpec,
+) -> Result<AdvisoryLock> {
+    let path = depos_lock_root(depos_root)
+        .join("packages")
+        .join(variant)
+        .join(&spec.name)
+        .join(&spec.namespace)
+        .join(format!("{}.lock", spec.version));
+    acquire_exclusive_lock(
+        &path,
+        &format!("{} in store variant {}", spec.package_id(), variant),
+    )
+}
+
+fn acquire_exclusive_lock(path: &Path, description: &str) -> Result<AdvisoryLock> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create lock directory {}", parent.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("failed to open lock file {}", path.display()))?;
+    let lock_error = match file.try_lock() {
+        Ok(()) => return Ok(AdvisoryLock { _file: Some(file) }),
+        Err(fs::TryLockError::WouldBlock) => {
+            eprintln!("depos: waiting for the lock on {description}");
+            match file.lock() {
+                Ok(()) => return Ok(AdvisoryLock { _file: Some(file) }),
+                Err(error) => error,
+            }
+        }
+        Err(fs::TryLockError::Error(error)) => error,
+    };
+    if lock_error.kind() == std::io::ErrorKind::Unsupported {
+        eprintln!(
+            "depos: warning: advisory locking is unsupported for {}; concurrent depos runs against this root are not serialized",
+            path.display()
+        );
+        return Ok(AdvisoryLock { _file: None });
+    }
+    Err(lock_error).with_context(|| format!("failed to lock {}", path.display()))
+}
+
 pub fn default_variant() -> String {
     let arch = host_arch();
     variant_for_target(&arch, TargetPlatform::Host).expect("host architecture is normalized")
@@ -844,6 +917,7 @@ pub fn registry_dir_from_manifest_for_target_platform(
 ) -> Result<PathBuf> {
     target_platform.validate_host()?;
     let depos_root = resolve_depos_root(depos_root)?;
+    let _root_lock = lock_depos_root(&depos_root)?;
     let requests = parse_manifest(manifest)?;
     rebuild_embedded_depofile_catalog(&depos_root, &requests)?;
     let catalog = load_catalog(&depos_root)?;
@@ -873,6 +947,7 @@ pub fn sync_registry_for_target_platform(
         .with_context(|| format!("failed to access manifest {}", options.manifest.display()))?;
     let executable = resolve_depos_executable(options.executable.as_deref())?;
 
+    let _root_lock = lock_depos_root(&depos_root)?;
     let requests = parse_manifest(&manifest)?;
     rebuild_embedded_depofile_catalog(&depos_root, &requests)?;
     let catalog = load_catalog(&depos_root)?;
@@ -1163,6 +1238,7 @@ fn materialize_one_local_package(
     executable: &Path,
     cache_inputs: &MaterializationCacheInputs,
 ) -> Result<()> {
+    let _package_lock = lock_package_variant(depos_root, variant, &package.spec)?;
     let store_root = package_store_root(depos_root, variant, &package.spec);
     fs::create_dir_all(&store_root)
         .with_context(|| format!("failed to create {}", store_root.display()))?;
@@ -1936,6 +2012,7 @@ fn execute_linux_namespaced_command_pipeline(
 
     let runtime_root_prefix = depos_root.join(".run").join("metalor-runtime");
     let runtime_package_root = runtime_root_prefix
+        .join(&variant)
         .join(&spec.name)
         .join(&spec.namespace)
         .join(&spec.version);
@@ -2071,6 +2148,7 @@ fn execute_linux_host_staged_system_pipeline(
     let variant_root = depos_root.join("store").join(&variant);
     let runtime_root_prefix = depos_root.join(".run").join("metalor-runtime");
     let runtime_package_root = runtime_root_prefix
+        .join(&variant)
         .join(&spec.name)
         .join(&spec.namespace)
         .join(&spec.version);
@@ -2192,6 +2270,7 @@ fn execute_command_pipeline(
 
     let runtime_root_prefix = depos_root.join(".run").join("metalor-runtime");
     let runtime_package_root = runtime_root_prefix
+        .join(&variant)
         .join(&spec.name)
         .join(&spec.namespace)
         .join(&spec.version);
@@ -7104,6 +7183,7 @@ fn destructive_store_root(manifest: &Path, expected: &Path) -> Result<PathBuf> {
 
 pub fn register_depofile(options: &RegisterOptions) -> Result<PackageStatus> {
     let depos_root = resolve_depos_root(&options.depos_root)?;
+    let _root_lock = lock_depos_root(&depos_root)?;
     let source_file = canonical_path(&options.file)?;
     ensure_namespace_name(&options.namespace)?;
     let spec = parse_depofile(&source_file)?;
@@ -7128,6 +7208,7 @@ pub fn register_depofile(options: &RegisterOptions) -> Result<PackageStatus> {
 
 pub fn unregister_depofile(options: &UnregisterOptions) -> Result<()> {
     let depos_root = resolve_depos_root(&options.depos_root)?;
+    let _root_lock = lock_depos_root(&depos_root)?;
     ensure_package_name(&options.name)?;
     ensure_namespace_name(&options.namespace)?;
     ensure_version_name(&options.version)?;
@@ -7232,6 +7313,11 @@ pub fn collect_statuses_for_target_platform(
 ) -> Result<Vec<PackageStatus>> {
     target_platform.validate_host()?;
     let depos_root = resolve_depos_root(&options.depos_root)?;
+    let _root_lock = if options.refresh {
+        Some(lock_depos_root(&depos_root)?)
+    } else {
+        None
+    };
 
     match (&options.name, &options.namespace, &options.version) {
         (Some(name), namespace, Some(version)) => {

@@ -71,6 +71,11 @@ That root holds:
 - materialized package outputs
 - generated CMake registries
 
+Commands that change a root (`sync`, `registry-dir`, `register`, `unregister`,
+and `status --refresh`) take an exclusive advisory lock on
+`.run/locks/root.lock`, so concurrent runs against one root wait for each other
+instead of overwriting each other's sources, build trees, and store outputs.
+
 ## Linux Provider Runtime Knobs
 
 On macOS and Windows, `BUILD_ROOT OCI <image>` enters the local Linux-provider path. Runtime selection stays outside the `DepoFile` surface:

@@ -198,6 +198,85 @@ fn sync_builds_dependents_against_the_globally_resolved_dependency_version() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn concurrent_syncs_of_different_variants_keep_each_store_on_its_own_variant() {
+    let sandbox = Sandbox::new();
+    let package_name = "variant_race";
+    let archive =
+        sandbox.create_source_archive("upstreams/variant_race", &[("README", "variant race\n")]);
+    sandbox.write(
+        &format!("depofiles/local/{package_name}/{RELEASE_NAMESPACE}/1.0.0/main.DepoFile"),
+        &format!(
+            "NAME {package_name}\nVERSION 1.0.0\nTARGET_PLATFORMS host ios-simulator\nSYSTEM_LIBS NEVER\nSOURCE URL {}\nBUILD_SYSTEM MANUAL\n{}ARTIFACT share/variant_race/platform.txt\n",
+            portable_file_url(&archive),
+            concat!(
+                "MANUAL_INSTALL_SH <<'EOF'\n",
+                "mkdir -p \"${DEPO_PREFIX}/share/variant_race\"\n",
+                "printf '%s\\n' \"${DEPO_TARGET_PLATFORM}\" > \"${DEPO_PREFIX}/share/variant_race/platform.txt\"\n",
+                // Keep each build in flight long enough for the other variant's
+                // sync to start while it runs.
+                "sleep 2\n",
+                "EOF\n",
+            )
+        ),
+    );
+    sandbox.write(
+        "manifests/variant_race.cmake",
+        "depos_require(variant_race VERSION 1.0.0)\n",
+    );
+    let options = SyncOptions {
+        depos_root: sandbox.depos_root(),
+        manifest: sandbox.depos_root().join("manifests/variant_race.cmake"),
+        executable: None,
+    };
+
+    let start = std::sync::Barrier::new(2);
+    let (host, simulator) = std::thread::scope(|scope| {
+        let host = scope.spawn(|| {
+            start.wait();
+            sync_registry_for_target_platform(&options, TargetPlatform::Host)
+        });
+        let simulator = scope.spawn(|| {
+            start.wait();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            sync_registry_for_target_platform(&options, TargetPlatform::IosSimulator)
+        });
+        (
+            host.join().expect("host sync thread"),
+            simulator.join().expect("simulator sync thread"),
+        )
+    });
+    let host = host.expect("concurrent host sync");
+    let simulator = simulator.expect("concurrent iOS simulator sync");
+
+    for (output, expected) in [(host, "host"), (simulator, "ios-simulator")] {
+        let variant = output
+            .registry_dir
+            .parent()
+            .expect("registry variant")
+            .file_name()
+            .expect("variant name")
+            .to_owned();
+        let recorded = fs::read_to_string(
+            sandbox
+                .depos_root()
+                .join("store")
+                .join(&variant)
+                .join(package_name)
+                .join(RELEASE_NAMESPACE)
+                .join("1.0.0/share/variant_race/platform.txt"),
+        )
+        .expect("read variant output");
+        assert_eq!(
+            recorded.trim(),
+            expected,
+            "store variant {} holds another variant's output",
+            variant.to_string_lossy()
+        );
+    }
+}
+
 #[test]
 fn sync_extracts_exact_multi_root_db_zip_url_source() {
     let sandbox = Sandbox::new();
