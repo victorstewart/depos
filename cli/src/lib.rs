@@ -7523,7 +7523,9 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
     let mut install = Vec::new();
     let mut stage_entries = Vec::new();
     let mut build_root = BuildRoot::System;
+    let mut build_root_declared = false;
     let mut toolchain = ToolchainSource::System;
+    let mut toolchain_declared = false;
     let mut toolchain_inputs = Vec::new();
     let mut build_arch = host_arch();
     let mut target_arch = build_arch.clone();
@@ -7575,6 +7577,7 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
         let line_number = directive.line_number;
         match keyword {
             "NAME" => {
+                ensure_directive_not_repeated(path, line_number, keyword, name.is_some())?;
                 let value = expect_single_token(path, line_number, keyword, remainder)?;
                 ensure_package_name(&value)?;
                 name = Some(value);
@@ -7587,6 +7590,7 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
                 );
             }
             "VERSION" => {
+                ensure_directive_not_repeated(path, line_number, keyword, version.is_some())?;
                 let value = expect_single_token(path, line_number, keyword, remainder)?;
                 ensure_version_name(&value)?;
                 version = Some(value);
@@ -7615,6 +7619,9 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
                         line_number
                     );
                 }
+                // A second SOURCE would silently replace the first, including
+                // dropping the SHA256 pin bound to it.
+                ensure_directive_not_repeated(path, line_number, keyword, fetch.is_some())?;
                 let parts = tokenize_arguments(remainder)?;
                 match parts.as_slice() {
                     [kind, url] if kind == "URL" => {
@@ -7769,7 +7776,15 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
                     );
                 }
                 match fetch.as_mut() {
-                    Some(FetchSpec::Url { sha256, .. }) => *sha256 = Some(value),
+                    Some(FetchSpec::Url { sha256, .. }) => {
+                        ensure_directive_not_repeated(
+                            path,
+                            line_number,
+                            keyword,
+                            sha256.is_some(),
+                        )?;
+                        *sha256 = Some(value);
+                    }
                     Some(FetchSpec::Git { .. }) => {
                         bail!(
                             "{}:{}: SHA256 is only valid for SOURCE URL",
@@ -8144,6 +8159,12 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
                 )?);
             }
             "BUILD_ROOT" => {
+                ensure_directive_not_repeated(
+                    path,
+                    line_number,
+                    keyword,
+                    std::mem::replace(&mut build_root_declared, true),
+                )?;
                 let parts = tokenize_arguments(remainder)?;
                 match parts.as_slice() {
                     [value] if value == "SYSTEM" => build_root = BuildRoot::System,
@@ -8159,6 +8180,12 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
                 }
             }
             "TOOLCHAIN" => {
+                ensure_directive_not_repeated(
+                    path,
+                    line_number,
+                    keyword,
+                    std::mem::replace(&mut toolchain_declared, true),
+                )?;
                 let value = expect_single_token(path, line_number, keyword, remainder)?;
                 toolchain = match value.as_str() {
                     "SYSTEM" => ToolchainSource::System,
@@ -10296,6 +10323,23 @@ fn split_keyword(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn ensure_directive_not_repeated(
+    path: &Path,
+    line_number: usize,
+    keyword: &str,
+    already_set: bool,
+) -> Result<()> {
+    if already_set {
+        bail!(
+            "{}:{}: {} is already set",
+            path.display(),
+            line_number,
+            keyword
+        );
+    }
+    Ok(())
+}
+
 fn ensure_empty(path: &Path, line_number: usize, keyword: &str, remainder: &str) -> Result<()> {
     if !remainder.is_empty() {
         bail!(
@@ -12043,6 +12087,74 @@ mod source_variant_tests {
             Some(FetchSpec::Url {
                 url: "https://x".to_string(),
                 sha256: Some("a".repeat(64)),
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod repeated_directive_tests {
+    use super::*;
+
+    #[test]
+    fn parse_depofile_rejects_repeated_single_value_directives() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("repeated.DepoFile");
+        let cases = [
+            (
+                "SOURCE",
+                format!("NAME x\nVERSION 1\nSOURCE URL https://x\nSHA256 {sha_a}\nSOURCE URL https://y\nARTIFACT bin/x\n"),
+            ),
+            (
+                "SOURCE",
+                "NAME x\nVERSION 1\nSOURCE GIT https://x main\nSOURCE GIT https://y main\nARTIFACT bin/x\n".to_string(),
+            ),
+            (
+                "SHA256",
+                format!("NAME x\nVERSION 1\nSOURCE URL https://x\nSHA256 {sha_a}\nSHA256 {sha_b}\nARTIFACT bin/x\n"),
+            ),
+            (
+                "NAME",
+                "NAME x\nNAME y\nVERSION 1\nSOURCE URL https://x\nARTIFACT bin/x\n".to_string(),
+            ),
+            (
+                "VERSION",
+                "NAME x\nVERSION 1\nVERSION 2\nSOURCE URL https://x\nARTIFACT bin/x\n".to_string(),
+            ),
+            (
+                "BUILD_ROOT",
+                "NAME x\nVERSION 1\nSOURCE URL https://x\nBUILD_ROOT SYSTEM\nBUILD_ROOT SCRATCH\nARTIFACT bin/x\n".to_string(),
+            ),
+            (
+                "TOOLCHAIN",
+                "NAME x\nVERSION 1\nSOURCE URL https://x\nTOOLCHAIN SYSTEM\nTOOLCHAIN ROOTFS\nARTIFACT bin/x\n".to_string(),
+            ),
+        ];
+        for (keyword, contents) in cases {
+            fs::write(&path, &contents).unwrap();
+            let error = parse_depofile(&path).expect_err(&format!(
+                "a repeated {keyword} must be rejected:\n{contents}"
+            ));
+            assert!(
+                format!("{error:#}").contains(&format!("{keyword} is already set")),
+                "{keyword}: {error:#}"
+            );
+        }
+
+        // A single declaration of each keeps parsing, and SHA256 stays bound to
+        // the URL source it follows.
+        fs::write(
+            &path,
+            format!("NAME x\nVERSION 1\nSOURCE URL https://x\nSHA256 {sha_a}\nBUILD_ROOT SYSTEM\nTOOLCHAIN SYSTEM\nARTIFACT bin/x\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_depofile(&path).unwrap().fetch,
+            Some(FetchSpec::Url {
+                url: "https://x".to_string(),
+                sha256: Some(sha_a),
             })
         );
     }

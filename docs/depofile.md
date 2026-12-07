@@ -24,6 +24,10 @@ That is enough for a header-only dependency: name, version, source, and exported
 - `DEPENDS <name> VERSION <version>`: consume another package
 - `ARTIFACT <path>`: publish a confined file, symlink, or directory tree; directory leaves are tracked as exports and escaping symlinks are rejected
 
+`NAME`, `VERSION`, `SOURCE`, `SHA256`, `BUILD_ROOT`, `TOOLCHAIN`, `PRIMARY_TARGET`, and
+`TARGET_PLATFORMS` may each appear only once; a repeated declaration is rejected instead of
+silently replacing the earlier one.
+
 ## Publishing A Library
 
 The recommended library-export shape is one detached top-level published `DepoFile` that
