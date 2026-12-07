@@ -3,7 +3,7 @@
 
 use crate::{
     canonical_path, package_store_root, registered_depofile_path, remove_existing_path,
-    resolve_dependency_specs, variant_for_target, PackageOrigin, PackageSpec,
+    variant_for_target, PackageOrigin, PackageSpec,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use metalor::runtime::linux_provider::{
@@ -119,6 +119,7 @@ pub(crate) fn execute_linux_provider_command_pipeline(
     depos_root: &Path,
     store_root: &Path,
     spec: &PackageSpec,
+    dependency_specs: &[PackageSpec],
     source_root: &Path,
     log: &mut String,
 ) -> Result<Vec<PathBuf>> {
@@ -129,11 +130,10 @@ pub(crate) fn execute_linux_provider_command_pipeline(
     let repo_root = provider_source_repo()?;
     provider.ensure_bootstrap(&repo_root, log)?;
 
-    let dependency_specs = resolve_dependency_specs(depos_root, spec)?;
     let job = provider.create_job(spec, log)?;
 
     stage_registered_depofile(&provider, depos_root, spec, &job.depos_root, log)?;
-    for dependency in &dependency_specs {
+    for dependency in dependency_specs {
         if dependency.origin == PackageOrigin::Local {
             stage_registered_depofile(&provider, depos_root, dependency, &job.depos_root, log)?;
         }

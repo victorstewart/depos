@@ -997,10 +997,12 @@ pub fn internal_materialize_prepared(options: &InternalMaterializePreparedOption
     let result = if !spec.needs_command_pipeline() {
         copy_declared_exports(&depos_root, &source_root, &store_root, &spec, &mut log)
     } else {
+        let dependency_specs = resolve_dependency_specs_from_catalog(&depos_root, &spec)?;
         execute_command_pipeline(
             &depos_root,
             &store_root,
             &spec,
+            &dependency_specs,
             &options.executable,
             &source_root,
             &mut log,
@@ -1031,11 +1033,12 @@ fn materialize_local_packages(
         validate_supported_command_pipeline(&package.spec)?;
     }
     let cache_inputs = MaterializationCacheInputs::resolve(selected, executable)?;
-    for layer in local_materialization_layers(depos_root, selected)? {
+    for layer in local_materialization_layers(selected)? {
         if layer.len() == 1 {
             materialize_one_local_package(
                 depos_root,
                 variant,
+                selected,
                 layer[0],
                 executable,
                 &cache_inputs,
@@ -1055,6 +1058,7 @@ fn materialize_local_packages(
                         materialize_one_local_package(
                             depos_root,
                             variant,
+                            selected,
                             package,
                             executable,
                             cache_inputs,
@@ -1154,6 +1158,7 @@ fn toolchain_input_identity(path: &Path) -> Result<ToolchainInputIdentity> {
 fn materialize_one_local_package(
     depos_root: &Path,
     variant: &str,
+    selected: &[ResolvedPackage],
     package: &ResolvedPackage,
     executable: &Path,
     cache_inputs: &MaterializationCacheInputs,
@@ -1166,6 +1171,7 @@ fn materialize_one_local_package(
         variant,
         &store_root,
         &package.spec,
+        selected,
         executable,
         cache_inputs,
     ) {
@@ -1186,7 +1192,6 @@ fn materialize_one_local_package(
 }
 
 fn local_materialization_layers<'a>(
-    depos_root: &Path,
     selected: &'a [ResolvedPackage],
 ) -> Result<Vec<Vec<&'a ResolvedPackage>>> {
     let local_packages = selected
@@ -1199,7 +1204,7 @@ fn local_materialization_layers<'a>(
 
     for package in selected {
         compute_local_materialization_depth(
-            depos_root,
+            selected,
             package,
             &local_packages,
             &mut visiting,
@@ -1228,7 +1233,7 @@ fn local_materialization_layers<'a>(
 }
 
 fn compute_local_materialization_depth<'a>(
-    depos_root: &Path,
+    selected: &[ResolvedPackage],
     package: &'a ResolvedPackage,
     local_packages: &BTreeMap<String, &'a ResolvedPackage>,
     visiting: &mut BTreeSet<String>,
@@ -1250,10 +1255,10 @@ fn compute_local_materialization_depth<'a>(
     }
 
     let mut max_dependency_depth = 0usize;
-    for dependency in resolve_dependency_specs(depos_root, &package.spec)? {
+    for dependency in resolve_dependency_specs(selected, &package.spec)? {
         if let Some(local_dependency) = local_packages.get(&dependency.package_id()) {
             let dependency_depth = compute_local_materialization_depth(
-                depos_root,
+                selected,
                 local_dependency,
                 local_packages,
                 visiting,
@@ -1367,7 +1372,53 @@ fn seed_builtin_package_roots(
     Ok(())
 }
 
-fn resolve_dependency_specs(depos_root: &Path, spec: &PackageSpec) -> Result<Vec<PackageSpec>> {
+/// Returns the direct dependencies of `spec` exactly as the global resolution
+/// selected them, so a package is always built against the same dependency
+/// versions that the generated registry links.
+fn resolve_dependency_specs(
+    selected: &[ResolvedPackage],
+    spec: &PackageSpec,
+) -> Result<Vec<PackageSpec>> {
+    let mut dependencies = Vec::new();
+    for dependency in &spec.depends {
+        let key = dependency.identity_key();
+        let resolved = selected
+            .iter()
+            .find(|package| package.spec.identity_key() == key)
+            .with_context(|| {
+                format!(
+                    "package '{}' depends on '{}[{}]', which is missing from the resolved package selection",
+                    spec.package_id(),
+                    dependency.name,
+                    dependency.namespace
+                )
+            })?;
+        if !request_mode_matches(&dependency.mode, &resolved.spec.version) {
+            bail!(
+                "package '{}' requires '{}[{}]' {} {}, but the resolved selection chose '{}'",
+                spec.package_id(),
+                dependency.name,
+                dependency.namespace,
+                dependency.mode.kind_str(),
+                dependency.mode.version_str(),
+                resolved.spec.version
+            );
+        }
+        let mut dependency_spec = resolved.spec.clone();
+        dependency_spec.target_platform = spec.target_platform;
+        dependencies.push(dependency_spec);
+    }
+    Ok(dependencies)
+}
+
+/// Resolves direct dependencies from the registered catalog. Only the Linux
+/// provider job uses this: its private depos root contains exactly the
+/// dependency DepoFiles the host selected and staged for it.
+#[cfg(target_os = "linux")]
+fn resolve_dependency_specs_from_catalog(
+    depos_root: &Path,
+    spec: &PackageSpec,
+) -> Result<Vec<PackageSpec>> {
     let catalog = load_catalog(depos_root)?;
     let by_key = group_catalog_by_key(&catalog);
     let mut dependencies = Vec::new();
@@ -1399,6 +1450,7 @@ fn materialize_local_package(
     variant: &str,
     store_root: &Path,
     spec: &PackageSpec,
+    selected: &[ResolvedPackage],
     executable: &Path,
     cache_inputs: &MaterializationCacheInputs,
 ) -> Result<String> {
@@ -1419,7 +1471,8 @@ fn materialize_local_package(
         variant,
     )?;
     let depofile_hash = registered_depofile_hash(depos_root, spec)?;
-    let dependency_keys = dependency_materialization_keys(depos_root, spec, variant)?;
+    let dependency_specs = resolve_dependency_specs(selected, spec)?;
+    let dependency_keys = dependency_materialization_keys(depos_root, &dependency_specs, variant)?;
     let resolved_source = resolve_package_source(depos_root, spec, &mut log)?;
     let toolchain_inputs = cache_inputs.for_package(spec)?;
     let build_key = materialization_build_key(
@@ -1465,6 +1518,7 @@ fn materialize_local_package(
             depos_root,
             store_root,
             spec,
+            &dependency_specs,
             executable,
             &source_root,
             &mut log,
@@ -1805,6 +1859,7 @@ fn execute_command_pipeline(
     depos_root: &Path,
     store_root: &Path,
     spec: &PackageSpec,
+    dependency_specs: &[PackageSpec],
     executable: &Path,
     source_root: &Path,
     log: &mut String,
@@ -1820,6 +1875,7 @@ fn execute_command_pipeline(
                 depos_root,
                 store_root,
                 spec,
+                dependency_specs,
                 executable,
                 source_root,
                 namespace_backend,
@@ -1843,6 +1899,7 @@ fn execute_command_pipeline(
                         depos_root,
                         store_root,
                         spec,
+                        dependency_specs,
                         source_root,
                         log,
                     )
@@ -1854,6 +1911,7 @@ fn execute_command_pipeline(
             depos_root,
             store_root,
             spec,
+            dependency_specs,
             source_root,
             log,
         ),
@@ -1865,6 +1923,7 @@ fn execute_linux_namespaced_command_pipeline(
     depos_root: &Path,
     store_root: &Path,
     spec: &PackageSpec,
+    dependency_specs: &[PackageSpec],
     executable: &Path,
     source_root: &Path,
     namespace_backend: LinuxNamespaceBackend,
@@ -1874,7 +1933,6 @@ fn execute_linux_namespaced_command_pipeline(
     let host = host_arch();
     let variant = variant_for_target(&spec.target_arch, spec.target_platform)?;
     let variant_root = depos_root.join("store").join(&variant);
-    let dependency_specs = resolve_dependency_specs(depos_root, spec)?;
 
     let runtime_root_prefix = depos_root.join(".run").join("metalor-runtime");
     let runtime_package_root = runtime_root_prefix
@@ -2000,6 +2058,7 @@ fn execute_linux_host_staged_system_pipeline(
     depos_root: &Path,
     store_root: &Path,
     spec: &PackageSpec,
+    dependency_specs: &[PackageSpec],
     source_root: &Path,
     log: &mut String,
 ) -> Result<Vec<PathBuf>> {
@@ -2010,7 +2069,6 @@ fn execute_linux_host_staged_system_pipeline(
 
     let variant = variant_for_target(&spec.target_arch, spec.target_platform)?;
     let variant_root = depos_root.join("store").join(&variant);
-    let dependency_specs = resolve_dependency_specs(depos_root, spec)?;
     let runtime_root_prefix = depos_root.join(".run").join("metalor-runtime");
     let runtime_package_root = runtime_root_prefix
         .join(&spec.name)
@@ -2113,6 +2171,7 @@ fn execute_command_pipeline(
     depos_root: &Path,
     store_root: &Path,
     spec: &PackageSpec,
+    dependency_specs: &[PackageSpec],
     _executable: &Path,
     source_root: &Path,
     log: &mut String,
@@ -2123,13 +2182,13 @@ fn execute_command_pipeline(
             depos_root,
             store_root,
             spec,
+            dependency_specs,
             source_root,
             log,
         );
     }
     let variant = variant_for_target(&spec.target_arch, spec.target_platform)?;
     let variant_root = depos_root.join("store").join(&variant);
-    let dependency_specs = resolve_dependency_specs(depos_root, spec)?;
 
     let runtime_root_prefix = depos_root.join(".run").join("metalor-runtime");
     let runtime_package_root = runtime_root_prefix
@@ -6408,11 +6467,11 @@ fn registered_depofile_hash(depos_root: &Path, spec: &PackageSpec) -> Result<Str
 
 fn dependency_materialization_keys(
     depos_root: &Path,
-    spec: &PackageSpec,
+    dependency_specs: &[PackageSpec],
     variant: &str,
 ) -> Result<Vec<(String, String)>> {
-    let mut keys = resolve_dependency_specs(depos_root, spec)?
-        .into_iter()
+    let mut keys = dependency_specs
+        .iter()
         .map(|dependency| {
             let package_id = dependency.package_id();
             let key = if dependency.origin == PackageOrigin::Local {
@@ -8966,6 +9025,14 @@ fn resolve_request_recursive(
     Ok(())
 }
 
+fn request_mode_matches(mode: &RequestMode, version: &str) -> bool {
+    match mode {
+        RequestMode::Latest => true,
+        RequestMode::Exact(expected) => version == expected,
+        RequestMode::Minimum(minimum) => compare_versions(version, minimum) != Ordering::Less,
+    }
+}
+
 fn ensure_request_compatible(existing: &ResolvedPackage, request: &PackageRequest) -> Result<()> {
     if existing.spec.name != request.name || existing.spec.namespace != request.namespace {
         bail!(
@@ -8975,14 +9042,7 @@ fn ensure_request_compatible(existing: &ResolvedPackage, request: &PackageReques
         );
     }
 
-    let request_matches = match &request.mode {
-        RequestMode::Latest => true,
-        RequestMode::Exact(version) => &existing.spec.version == version,
-        RequestMode::Minimum(version) => {
-            compare_versions(&existing.spec.version, version) != Ordering::Less
-        }
-    };
-    if !request_matches {
+    if !request_mode_matches(&request.mode, &existing.spec.version) {
         bail!(
             "package '{}[{}]' was already resolved to '{}', which does not satisfy the later request '{} {}'",
             request.name,

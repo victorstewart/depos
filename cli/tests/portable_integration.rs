@@ -126,6 +126,78 @@ fn sync_preserves_host_and_ios_materializations_across_switches() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn sync_builds_dependents_against_the_globally_resolved_dependency_version() {
+    let sandbox = Sandbox::new();
+    for version in ["1.0", "2.0"] {
+        let archive = sandbox.create_source_archive(
+            &format!("upstreams/zl-{version}"),
+            &[("include/zl/version.h", &format!("ZL {version}\n"))],
+        );
+        sandbox.write(
+            &format!("depofiles/local/zl/{RELEASE_NAMESPACE}/{version}/main.DepoFile"),
+            &format!(
+                "NAME zl\nVERSION {version}\nSYSTEM_LIBS NEVER\nSOURCE URL {}\nTARGET zl::zl INTERFACE include\n",
+                portable_file_url(&archive)
+            ),
+        );
+    }
+    let app_archive = sandbox.create_source_archive("upstreams/zl-app", &[("README", "zl app\n")]);
+    sandbox.write(
+        &format!("depofiles/local/zl_app/{RELEASE_NAMESPACE}/1.0/main.DepoFile"),
+        &format!(
+            "NAME zl_app\nVERSION 1.0\nSYSTEM_LIBS NEVER\nDEPENDS zl\nSOURCE URL {}\nBUILD_SYSTEM MANUAL\n{}ARTIFACT share/zl_app/zl-version.txt\n",
+            portable_file_url(&app_archive),
+            concat!(
+                "MANUAL_INSTALL_SH <<'EOF'\n",
+                "mkdir -p \"${DEPO_PREFIX}/share/zl_app\"\n",
+                "cp \"${dep:zl}/include/zl/version.h\" \"${DEPO_PREFIX}/share/zl_app/zl-version.txt\"\n",
+                "EOF\n",
+            )
+        ),
+    );
+
+    // Materialize the newer dependency first so a fresh per-package
+    // re-resolution of `DEPENDS zl` (LATEST) would find its store populated.
+    sandbox.write("manifests/zl-new.cmake", "depos_require(zl VERSION 2.0)\n");
+    sync_registry(&SyncOptions {
+        depos_root: sandbox.depos_root(),
+        manifest: sandbox.depos_root().join("manifests/zl-new.cmake"),
+        executable: None,
+    })
+    .expect("sync zl 2.0");
+
+    sandbox.write(
+        "manifests/zl-app.cmake",
+        "depos_require(zl VERSION 1.0)\ndepos_require(zl_app)\n",
+    );
+    let output = sync_registry(&SyncOptions {
+        depos_root: sandbox.depos_root(),
+        manifest: sandbox.depos_root().join("manifests/zl-app.cmake"),
+        executable: None,
+    })
+    .expect("sync zl 1.0 with its dependent");
+
+    let selected_zl = output
+        .selected
+        .iter()
+        .find(|package| package.spec.name == "zl")
+        .expect("zl is selected");
+    assert_eq!(selected_zl.spec.version, "1.0");
+    let built_against = fs::read_to_string(sandbox.package_store_path(
+        "zl_app",
+        RELEASE_NAMESPACE,
+        "1.0",
+        "share/zl_app/zl-version.txt",
+    ))
+    .expect("read dependent build input record");
+    assert_eq!(
+        built_against, "ZL 1.0\n",
+        "zl_app must be built against the zl version the registry links"
+    );
+}
+
 #[test]
 fn sync_extracts_exact_multi_root_db_zip_url_source() {
     let sandbox = Sandbox::new();
