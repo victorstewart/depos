@@ -2063,7 +2063,8 @@ fn sync_replaces_stale_owned_exports_and_unregister_cleans_store() {
         .exists());
     assert!(!sandbox
         .depos_root()
-        .join(".run/exports/owned_demo/release/1.0.0.exports")
+        .join(".run/exports/owned_demo/release/1.0.0")
+        .join(format!("{}.exports", default_variant()))
         .exists());
 }
 
@@ -2104,7 +2105,8 @@ fn sync_reconciles_exports_through_a_symlinked_store_root() {
     symlink(&package_root, &aliased_package_root).expect("create store alias");
     let export_manifest = sandbox
         .depos_root()
-        .join(".run/exports/symlinked_store_demo/release/1.0.0.exports");
+        .join(".run/exports/symlinked_store_demo/release/1.0.0")
+        .join(format!("{}.exports", default_variant()));
     let contents = fs::read_to_string(&export_manifest).expect("read export manifest");
     let mut lines = contents.lines();
     lines.next().expect("store root line");
@@ -4336,7 +4338,7 @@ fn foreign_arch() -> &'static str {
 }
 
 fn variant_for_test_arch(arch: &str) -> String {
-    format!("{arch}-{arch}_v1")
+    format!("linux-{arch}-{arch}_v2")
 }
 
 fn collect_named_files(root: &Path, file_name: &str, output: &mut Vec<PathBuf>) {
@@ -4415,7 +4417,8 @@ impl Sandbox {
             .join("logs")
             .join(name)
             .join(namespace)
-            .join(format!("{version}.log"))
+            .join(version)
+            .join(format!("{}.log", default_variant()))
     }
 
     fn package_store_path_for_variant(

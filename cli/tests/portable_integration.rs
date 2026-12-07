@@ -8,7 +8,7 @@ use depos::{
     collect_statuses, collect_statuses_for_target_platform, sync_registry_for_target_platform,
     unregister_depofile, PackageState, StatusOptions, TargetPlatform, UnregisterOptions,
 };
-use depos::{host_arch, sync_registry, SyncOptions};
+use depos::{default_variant, host_arch, sync_registry, SyncOptions};
 use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
@@ -45,7 +45,7 @@ fn empty_manifest_registry_remains_target_platform_specific() {
         .file_name()
         .expect("variant name")
         .to_string_lossy();
-    assert!(variant.ends_with("-ios_v1"), "{variant}");
+    assert!(variant.ends_with("-ios_v2"), "{variant}");
 }
 
 #[cfg(target_os = "macos")]
@@ -96,7 +96,7 @@ fn sync_preserves_host_and_ios_materializations_across_switches() {
     assert_eq!(host_status[0].state, PackageState::Green);
     assert_eq!(ios_status[0].state, PackageState::Green);
     assert!(host_status[0].message.contains(&host_arch()));
-    assert!(ios_status[0].message.contains("-ios_v1"));
+    assert!(ios_status[0].message.contains("-ios_v2"));
 
     let mut exports = Vec::new();
     for output in [host, ios] {
@@ -1587,7 +1587,10 @@ impl Sandbox {
     ) -> PathBuf {
         self.depos_root()
             .join("store")
-            .join(format!("{target_arch}-{target_arch}_v1"))
+            .join(format!(
+                "{}-{target_arch}-{target_arch}_v2",
+                std::env::consts::OS
+            ))
             .join(name)
             .join(namespace)
             .join(version)
@@ -1601,7 +1604,8 @@ impl Sandbox {
                 .join("logs")
                 .join(name)
                 .join(namespace)
-                .join(format!("{version}.log")),
+                .join(version)
+                .join(format!("{}.log", default_variant())),
         )
         .expect("read materialization log")
     }
@@ -1619,7 +1623,8 @@ impl Sandbox {
             .join("logs")
             .join(name)
             .join(namespace)
-            .join(format!("{version}.log"));
+            .join(version)
+            .join(format!("{}.log", default_variant()));
         let contents = fs::read_to_string(path)?;
         let all_lines = contents.lines().collect::<Vec<_>>();
         let start = all_lines.len().saturating_sub(tail_lines);

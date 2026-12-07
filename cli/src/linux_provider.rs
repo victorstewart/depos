@@ -3,7 +3,7 @@
 
 use crate::{
     canonical_path, package_store_root, registered_depofile_path, remove_existing_path,
-    variant_for_target, PackageOrigin, PackageSpec,
+    variant_for_target, variant_for_target_on_host, PackageOrigin, PackageSpec,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use metalor::runtime::linux_provider::{
@@ -47,7 +47,6 @@ struct LinuxProvider {
 struct ProviderJob {
     root: String,
     depos_root: String,
-    variant: String,
     variant_root: String,
     store_root: String,
 }
@@ -131,13 +130,14 @@ pub(crate) fn execute_linux_provider_command_pipeline(
     provider.ensure_bootstrap(&repo_root, log)?;
 
     let job = provider.create_job(spec, log)?;
+    let host_variant = variant_for_target(&spec.target_arch, spec.target_platform)?;
 
     stage_registered_depofile(&provider, depos_root, spec, &job.depos_root, log)?;
     for dependency in dependency_specs {
         if dependency.origin == PackageOrigin::Local {
             stage_registered_depofile(&provider, depos_root, dependency, &job.depos_root, log)?;
         }
-        let dependency_store_root = package_store_root(depos_root, &job.variant, dependency);
+        let dependency_store_root = package_store_root(depos_root, &host_variant, dependency);
         provider.session.stage_host_path(
             &dependency_store_root,
             &remote_store_parent(&job.variant_root, dependency),
@@ -271,7 +271,9 @@ impl LinuxProvider {
     }
 
     fn create_job(&self, spec: &PackageSpec, log: &mut String) -> Result<ProviderJob> {
-        let variant = variant_for_target(&spec.target_arch, spec.target_platform)?;
+        // The provider-side depos binary runs on Linux and computes its own
+        // (Linux) variant, so the staged job tree must use that variant.
+        let variant = variant_for_target_on_host("linux", &spec.target_arch, spec.target_platform)?;
         let root = self
             .session
             .prepare_job_root(&self.runtime, &spec.name, log)?
@@ -289,7 +291,6 @@ impl LinuxProvider {
         Ok(ProviderJob {
             root: root.clone(),
             depos_root,
-            variant,
             variant_root,
             store_root,
         })

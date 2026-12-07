@@ -772,11 +772,37 @@ pub fn host_arch() -> String {
 }
 
 fn variant_for_target(target_arch: &str, target_platform: TargetPlatform) -> Result<String> {
+    variant_for_target_on_host(host_build_os(), target_arch, target_platform)
+}
+
+/// Store/registry variants name the OS that materialized them: a macOS host
+/// and a Linux guest of the same architecture can share one depos root (for
+/// example a repository-local `.depos`), and their artifacts are not
+/// interchangeable. `.depos.cmake` (`depos_default_variant`) must compute the
+/// same string.
+fn variant_for_target_on_host(
+    host_os: &str,
+    target_arch: &str,
+    target_platform: TargetPlatform,
+) -> Result<String> {
+    let host_os = normalize_source_variant_os(host_os)?;
     let arch = normalize_arch_name(target_arch)?;
     match target_platform {
-        TargetPlatform::Host => Ok(format!("{arch}-{arch}_v1")),
-        _ => Ok(format!("{arch}-{arch}-{}_v1", target_platform.as_str())),
+        TargetPlatform::Host => Ok(format!("{host_os}-{arch}-{arch}_v2")),
+        _ => Ok(format!(
+            "{host_os}-{arch}-{arch}-{}_v2",
+            target_platform.as_str()
+        )),
     }
+}
+
+/// Before variants named the host OS, the default host variant was
+/// `<arch>-<arch>_v1` and its metadata lived in flat `<version>.<ext>` files.
+/// Those files can only belong to that legacy variant; current variants always
+/// use per-variant metadata files so hosts sharing a root never share them.
+fn legacy_flat_metadata_variant() -> String {
+    let arch = host_arch();
+    format!("{arch}-{arch}_v1")
 }
 
 fn package_relative_store_root(spec: &PackageSpec) -> PathBuf {
@@ -6848,7 +6874,7 @@ fn variant_metadata_paths_for_package(
     if legacy.is_file() {
         paths.push(VariantMetadataPath {
             path: legacy,
-            variant: default_variant(),
+            variant: legacy_flat_metadata_variant(),
         });
     }
     let variants = root.join(version);
@@ -11341,7 +11367,7 @@ fn status_file_path(
         .join("status")
         .join(name)
         .join(namespace);
-    if variant == default_variant() {
+    if variant == legacy_flat_metadata_variant() {
         root.join(format!("{version}.status"))
     } else {
         root.join(version).join(format!("{variant}.status"))
@@ -11360,7 +11386,7 @@ fn log_file_path(
         .join("logs")
         .join(name)
         .join(namespace);
-    if variant == default_variant() {
+    if variant == legacy_flat_metadata_variant() {
         root.join(format!("{version}.log"))
     } else {
         root.join(version).join(format!("{variant}.log"))
@@ -11379,7 +11405,7 @@ fn export_manifest_path(
         .join("exports")
         .join(name)
         .join(namespace);
-    if variant == default_variant() {
+    if variant == legacy_flat_metadata_variant() {
         root.join(format!("{version}.exports"))
     } else {
         root.join(version).join(format!("{variant}.exports"))
@@ -11407,7 +11433,7 @@ fn materialization_state_path(
         .join("materialization")
         .join(name)
         .join(namespace);
-    if variant == default_variant() {
+    if variant == legacy_flat_metadata_variant() {
         root.join(format!("{version}.state"))
     } else {
         root.join(version).join(format!("{variant}.state"))
@@ -12084,18 +12110,58 @@ mod target_platform_tests {
     }
 
     #[test]
-    fn target_platform_separates_variants_and_materialization_keys() {
+    fn host_os_separates_store_variants_and_variant_metadata() {
+        let linux = variant_for_target_on_host("linux", "arm64", TargetPlatform::Host).unwrap();
+        let macos = variant_for_target_on_host("macos", "aarch64", TargetPlatform::Host).unwrap();
+        assert_eq!(linux, "linux-aarch64-aarch64_v2");
+        assert_eq!(macos, "macos-aarch64-aarch64_v2");
         assert_eq!(
             variant_for_target("aarch64", TargetPlatform::Host).unwrap(),
-            "aarch64-aarch64_v1"
+            format!("{}-aarch64-aarch64_v2", host_build_os())
+        );
+        assert!(variant_for_target_on_host("plan9", "aarch64", TargetPlatform::Host).is_err());
+
+        let root = Path::new("/depos-root");
+        for (left, right) in [
+            (
+                status_file_path(root, "demo", "release", "1.0", &linux),
+                status_file_path(root, "demo", "release", "1.0", &macos),
+            ),
+            (
+                log_file_path(root, "demo", "release", "1.0", &linux),
+                log_file_path(root, "demo", "release", "1.0", &macos),
+            ),
+            (
+                export_manifest_path(root, "demo", "release", "1.0", &linux),
+                export_manifest_path(root, "demo", "release", "1.0", &macos),
+            ),
+            (
+                materialization_state_path(root, "demo", "release", "1.0", &linux),
+                materialization_state_path(root, "demo", "release", "1.0", &macos),
+            ),
+        ] {
+            assert_ne!(left, right, "hosts sharing a root must not share metadata");
+        }
+        assert_ne!(
+            variant_package_store_root(root, &linux, "demo", "release", "1.0"),
+            variant_package_store_root(root, &macos, "demo", "release", "1.0")
+        );
+    }
+
+    #[test]
+    fn target_platform_separates_variants_and_materialization_keys() {
+        let os = host_build_os();
+        assert_eq!(
+            variant_for_target("aarch64", TargetPlatform::Host).unwrap(),
+            format!("{os}-aarch64-aarch64_v2")
         );
         assert_eq!(
             variant_for_target("aarch64", TargetPlatform::Ios).unwrap(),
-            "aarch64-aarch64-ios_v1"
+            format!("{os}-aarch64-aarch64-ios_v2")
         );
         assert_eq!(
             variant_for_target("aarch64", TargetPlatform::IosSimulator).unwrap(),
-            "aarch64-aarch64-ios-simulator_v1"
+            format!("{os}-aarch64-aarch64-ios-simulator_v2")
         );
 
         let provenance = SourceProvenance::default();

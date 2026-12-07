@@ -64,6 +64,13 @@ depos_root/
   registry/<variant>/<manifest-profile>/...
 ```
 
+`<variant>` names the host OS, the target architecture, and any non-host target
+platform, for example `linux-aarch64-aarch64_v2`, `macos-aarch64-aarch64_v2`, or
+`macos-aarch64-aarch64-ios-simulator_v2`, so a macOS host and a Linux guest that
+share one root never share store outputs or package metadata. Stores written
+under the earlier `<arch>-<arch>_v1` names are not reused; packages are rebuilt
+into the new variant on the next sync.
+
 That root holds:
 
 - registered `DepoFile`s
