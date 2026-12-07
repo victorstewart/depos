@@ -278,6 +278,45 @@ fn concurrent_syncs_of_different_variants_keep_each_store_on_its_own_variant() {
 }
 
 #[test]
+fn sync_accepts_an_uppercase_sha256_for_a_url_source() {
+    use sha2::{Digest, Sha256};
+
+    let sandbox = Sandbox::new();
+    let package_name = "uppercase_digest_demo";
+    let archive = sandbox.create_source_archive(
+        "upstreams/uppercase_digest_demo",
+        &[("include/uppercase_digest_demo/demo.h", "#pragma once\n")],
+    );
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(fs::read(&archive).expect("read source archive"))
+    )
+    .to_ascii_uppercase();
+    let result = sync_with_depofile(
+        &sandbox,
+        package_name,
+        &format!(
+            "NAME {package_name}\nVERSION 1.0.0\nSYSTEM_LIBS NEVER\nSOURCE URL {}\nSHA256 {digest}\nTARGET {package_name}::{package_name} INTERFACE include\n",
+            portable_file_url(&archive)
+        ),
+    );
+    expect_sync_success(
+        &sandbox,
+        package_name,
+        result,
+        "an uppercase SHA256 of the archive should verify",
+    );
+    assert!(sandbox
+        .package_store_path(
+            package_name,
+            RELEASE_NAMESPACE,
+            "1.0.0",
+            "include/uppercase_digest_demo/demo.h"
+        )
+        .is_file());
+}
+
+#[test]
 fn sync_extracts_exact_multi_root_db_zip_url_source() {
     let sandbox = Sandbox::new();
     let archive = sandbox.create_zip_archive(

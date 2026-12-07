@@ -7700,7 +7700,8 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
                     os,
                     build_arch,
                     url: url.clone(),
-                    sha256: sha256.clone(),
+                    // Digests are compared against lowercase hex output.
+                    sha256: sha256.to_ascii_lowercase(),
                 });
             }
             "ARTIFACT" => {
@@ -7775,6 +7776,8 @@ pub fn parse_depofile(path: &Path) -> Result<PackageSpec> {
                         line_number
                     );
                 }
+                // Digests are compared against lowercase hex output.
+                let value = value.to_ascii_lowercase();
                 match fetch.as_mut() {
                     Some(FetchSpec::Url { sha256, .. }) => {
                         ensure_directive_not_repeated(
@@ -12087,6 +12090,47 @@ mod source_variant_tests {
             Some(FetchSpec::Url {
                 url: "https://x".to_string(),
                 sha256: Some("a".repeat(64)),
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod sha256_directive_tests {
+    use super::*;
+
+    #[test]
+    fn parse_depofile_normalizes_sha256_digests_to_lowercase() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("digest.DepoFile");
+        let upper = "ABCDEF0123456789".repeat(4);
+        let lower = upper.to_ascii_lowercase();
+        fs::write(
+            &path,
+            format!("NAME x\nVERSION 1\nSOURCE URL https://x\nSHA256 {upper}\nARTIFACT bin/x\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_depofile(&path).unwrap().fetch,
+            Some(FetchSpec::Url {
+                url: "https://x".to_string(),
+                sha256: Some(lower.clone()),
+            })
+        );
+        fs::write(
+            &path,
+            format!(
+                "NAME x\nVERSION 1\nSOURCE_VARIANT {} {} URL https://x SHA256 {upper}\nARTIFACT bin/x\n",
+                host_build_os(),
+                host_arch()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_depofile(&path).unwrap().fetch,
+            Some(FetchSpec::Url {
+                url: "https://x".to_string(),
+                sha256: Some(lower),
             })
         );
     }
