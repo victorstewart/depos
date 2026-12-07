@@ -11237,8 +11237,40 @@ fn group_catalog_by_key(catalog: &[PackageSpec]) -> BTreeMap<PackageKey, Vec<Pac
 }
 
 fn compare_versions(left: &str, right: &str) -> Ordering {
-    let left_tokens = version_tokens(left);
-    let right_tokens = version_tokens(right);
+    let (left_release, left_pre_release) = split_pre_release(left);
+    let (right_release, right_pre_release) = split_pre_release(right);
+    compare_version_tokens(
+        &version_tokens(left_release),
+        &version_tokens(right_release),
+    )
+    .then_with(|| match (left_pre_release, right_pre_release) {
+        (None, None) => Ordering::Equal,
+        // As in semver, a pre-release ranks below its release.
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => {
+            compare_version_tokens(&version_tokens(left), &version_tokens(right))
+        }
+    })
+    .then_with(|| left.cmp(right))
+}
+
+/// Splits `<numeric dotted release>-<pre-release>` (for example `1.0.0-rc1`).
+/// Versions whose part before the first `-` is not a numeric release keep
+/// their whole text as the release.
+fn split_pre_release(value: &str) -> (&str, Option<&str>) {
+    if let Some((release, pre_release)) = value.split_once('-') {
+        let numeric_release = release
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+        if numeric_release && !pre_release.is_empty() {
+            return (release, Some(pre_release));
+        }
+    }
+    (value, None)
+}
+
+fn compare_version_tokens(left_tokens: &[VersionToken], right_tokens: &[VersionToken]) -> Ordering {
     for index in 0..left_tokens.len().max(right_tokens.len()) {
         let left_token = left_tokens.get(index);
         let right_token = right_tokens.get(index);
@@ -11290,7 +11322,7 @@ fn compare_versions(left: &str, right: &str) -> Ordering {
             (None, None) => break,
         }
     }
-    left.cmp(right)
+    Ordering::Equal
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12092,6 +12124,52 @@ mod source_variant_tests {
                 sha256: Some("a".repeat(64)),
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod version_ordering_tests {
+    use super::*;
+
+    fn candidate(version: &str) -> PackageSpec {
+        let mut spec = builtin_catalog().remove(0);
+        spec.version = version.to_string();
+        spec
+    }
+
+    #[test]
+    fn pre_release_versions_sort_below_their_release() {
+        assert_eq!(compare_versions("1.0.0-rc1", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0.0", "1.0.0-rc1"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0-rc1", "1.0.0-rc2"), Ordering::Less);
+        assert_eq!(
+            compare_versions("1.0.0-alpha", "1.0.0-alpha.1"),
+            Ordering::Less
+        );
+        assert_eq!(compare_versions("1.0.0-rc1", "0.9.9"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.1-rc1", "1.0.0"), Ordering::Greater);
+        assert_eq!(compare_versions("2.1-beta", "2.1"), Ordering::Less);
+        // Existing ordering for other text segments is unchanged.
+        assert_eq!(compare_versions("1.2.10", "1.2.9"), Ordering::Greater);
+        assert_eq!(compare_versions("main", "master"), Ordering::Less);
+
+        let candidates = vec![candidate("1.0.0"), candidate("1.0.0-rc1")];
+        assert_eq!(
+            select_package(&candidates, &RequestMode::Minimum("1.0.0-rc1".to_string()))
+                .unwrap()
+                .version,
+            "1.0.0"
+        );
+        assert_eq!(
+            select_package(&candidates, &RequestMode::Latest)
+                .unwrap()
+                .version,
+            "1.0.0"
+        );
+        assert!(!request_mode_matches(
+            &RequestMode::Minimum("1.0.0".to_string()),
+            "1.0.0-rc1"
+        ));
     }
 }
 
