@@ -78,10 +78,25 @@ That root holds:
 - materialized package outputs
 - generated CMake registries
 
-Commands that change a root (`sync`, `registry-dir`, `register`, `unregister`,
-and `status --refresh`) take an exclusive advisory lock on
-`.run/locks/root.lock`, so concurrent runs against one root wait for each other
-instead of overwriting each other's sources, build trees, and store outputs.
+Several depos processes may share one root, for example concurrent CMake
+configures of different build trees. They coordinate through advisory file
+locks under `.run/locks/` rather than one root-wide lock, so unrelated packages
+still materialize in parallel:
+
+- `sources/<name>/<namespace>/<version>.lock` guards a package's download tree.
+  Fetching, extracting, and building from it hold this lock; sources are
+  cloned or extracted into a private sibling directory and renamed into place.
+- `packages/<variant>/<name>/<namespace>/<version>.lock` guards a package's
+  store in one variant. Rebuilding the store holds it exclusively; building a
+  dependent holds it shared, so a store is never rebuilt under a build that
+  reads it. A process that waited for another's build finds the store current
+  and reuses it.
+- `root.lock` guards the embedded `DepoFile` catalog. `sync` stages its catalog
+  privately and holds this lock only to publish it and resolve requests;
+  `registry-dir`, `register`, `unregister`, and `status --refresh` hold it for
+  the whole command.
+
+Generated registry files are replaced atomically.
 
 ## Linux Provider Runtime Knobs
 

@@ -597,6 +597,16 @@ struct ToolchainInputIdentity {
 struct MaterializationCacheInputs {
     engine: MaterializationEngineIdentity,
     toolchain_inputs: BTreeMap<String, ToolchainInputIdentity>,
+    registered_depofiles: BTreeMap<String, RegisteredDepofile>,
+}
+
+/// The DepoFile a package was resolved from, captured under the root lock.
+/// Materialization runs without that lock while other syncs may republish the
+/// embedded catalog, so it uses this identity instead of rereading the file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RegisteredDepofile {
+    path: PathBuf,
+    sha256: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -615,8 +625,18 @@ enum SourcePreparationPlan {
     },
     Url {
         archive_path: PathBuf,
+        archive_digest: String,
         source_root: PathBuf,
     },
+}
+
+/// How the caller will use a prepared source tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceUse {
+    /// Only reads it (catalog hydration reads embedded DepoFiles).
+    ReadOnly,
+    /// Builds from it; the build may write into the tree.
+    Build,
 }
 
 impl Display for PackageStatus {
@@ -685,8 +705,23 @@ pub struct StatusOptions {
     pub refresh: bool,
 }
 
-/// An exclusive advisory lock held for the lifetime of the value. The lock is
-/// released when the underlying file handle is closed on drop.
+/// An advisory file lock (flock/LockFileEx) held for the lifetime of the value.
+/// The lock is released when the underlying file handle is closed on drop, so
+/// it also releases when the holding process dies.
+///
+/// Concurrent depos processes sharing one root coordinate through these locks
+/// rather than one root-wide lock, so unrelated packages still materialize in
+/// parallel. Locks are always taken in this order, and no holder waits for a
+/// lock earlier in the order, so lock waits cannot form a cycle:
+///
+/// 1. the root lock, held only while the embedded DepoFile catalog is
+///    published and requests are resolved, or for a whole non-sync command;
+/// 2. a package's variant lock (exclusive while its store is rebuilt);
+/// 3. the package's source lock (its download tree and provenance);
+/// 4. shared variant locks on every dependency whose store the build reads,
+///    taken in dependency order, which follows the acyclic package graph.
+///
+/// A sync never takes the root lock while it holds a package lock.
 #[derive(Debug)]
 struct AdvisoryLock {
     _file: Option<fs::File>,
@@ -696,36 +731,84 @@ fn depos_lock_root(depos_root: &Path) -> PathBuf {
     depos_root.join(".run").join("locks")
 }
 
-/// Serializes every operation that mutates shared root state: the embedded
-/// DepoFile catalog, the source download cache, store materializations,
-/// registry outputs and package metadata. Syncs that ran concurrently against
-/// one root used to clobber each other's catalog, sources and build trees.
+/// Guards the embedded DepoFile catalog and registered DepoFiles. A sync holds
+/// it only to publish its staged catalog and resolve requests against it;
+/// `registry-dir`, `register`, `unregister` and `status --refresh` hold it for
+/// the whole command.
 fn lock_depos_root(depos_root: &Path) -> Result<AdvisoryLock> {
-    acquire_exclusive_lock(
+    acquire_lock(
         &depos_lock_root(depos_root).join("root.lock"),
         &format!("depos root {}", depos_root.display()),
+        LockMode::Exclusive,
     )
 }
 
-/// Serializes materialization of one package in one store variant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockMode {
+    Exclusive,
+    Shared,
+}
+
+fn package_variant_lock_path(
+    depos_root: &Path,
+    variant: &str,
+    name: &str,
+    namespace: &str,
+    version: &str,
+) -> PathBuf {
+    depos_lock_root(depos_root)
+        .join("packages")
+        .join(variant)
+        .join(name)
+        .join(namespace)
+        .join(format!("{version}.lock"))
+}
+
+/// Guards one package's store, runtime build tree and materialization
+/// metadata in one store variant. Rebuilding the store takes it exclusively;
+/// a dependent's build takes it shared so the store it reads cannot be
+/// rebuilt in place underneath it.
 fn lock_package_variant(
     depos_root: &Path,
     variant: &str,
     spec: &PackageSpec,
+    mode: LockMode,
 ) -> Result<AdvisoryLock> {
-    let path = depos_lock_root(depos_root)
-        .join("packages")
-        .join(variant)
-        .join(&spec.name)
-        .join(&spec.namespace)
-        .join(format!("{}.lock", spec.version));
-    acquire_exclusive_lock(
-        &path,
+    acquire_lock(
+        &package_variant_lock_path(
+            depos_root,
+            variant,
+            &spec.name,
+            &spec.namespace,
+            &spec.version,
+        ),
         &format!("{} in store variant {}", spec.package_id(), variant),
+        mode,
     )
 }
 
-fn acquire_exclusive_lock(path: &Path, description: &str) -> Result<AdvisoryLock> {
+/// Guards one package version's download tree (`downloads/<name>/<ns>/<ver>`)
+/// and source provenance, which every store variant of the package shares.
+/// Fetching, extracting, and building from that tree (the build mounts it
+/// read-write) all hold it.
+fn lock_package_source(
+    depos_root: &Path,
+    name: &str,
+    namespace: &str,
+    version: &str,
+) -> Result<AdvisoryLock> {
+    acquire_lock(
+        &depos_lock_root(depos_root)
+            .join("sources")
+            .join(name)
+            .join(namespace)
+            .join(format!("{version}.lock")),
+        &format!("the {name}[{namespace}]@{version} source tree"),
+        LockMode::Exclusive,
+    )
+}
+
+fn acquire_lock(path: &Path, description: &str, mode: LockMode) -> Result<AdvisoryLock> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create lock directory {}", parent.display()))?;
@@ -737,11 +820,19 @@ fn acquire_exclusive_lock(path: &Path, description: &str) -> Result<AdvisoryLock
         .truncate(false)
         .open(path)
         .with_context(|| format!("failed to open lock file {}", path.display()))?;
-    let lock_error = match file.try_lock() {
+    let attempt = match mode {
+        LockMode::Exclusive => file.try_lock(),
+        LockMode::Shared => file.try_lock_shared(),
+    };
+    let lock_error = match attempt {
         Ok(()) => return Ok(AdvisoryLock { _file: Some(file) }),
         Err(fs::TryLockError::WouldBlock) => {
             eprintln!("depos: waiting for the lock on {description}");
-            match file.lock() {
+            let blocking = match mode {
+                LockMode::Exclusive => file.lock(),
+                LockMode::Shared => file.lock_shared(),
+            };
+            match blocking {
                 Ok(()) => return Ok(AdvisoryLock { _file: Some(file) }),
                 Err(error) => error,
             }
@@ -943,9 +1034,10 @@ pub fn registry_dir_from_manifest_for_target_platform(
 ) -> Result<PathBuf> {
     target_platform.validate_host()?;
     let depos_root = resolve_depos_root(depos_root)?;
-    let _root_lock = lock_depos_root(&depos_root)?;
     let requests = parse_manifest(manifest)?;
-    rebuild_embedded_depofile_catalog(&depos_root, &requests)?;
+    let staged_catalog = stage_embedded_depofile_catalog(&depos_root, &requests)?;
+    let _root_lock = lock_depos_root(&depos_root)?;
+    publish_embedded_depofile_catalog(&depos_root, staged_catalog)?;
     let catalog = load_catalog(&depos_root)?;
     let mut selected = resolve_requests(&catalog, &requests)?;
     apply_target_platform(&mut selected, target_platform)?;
@@ -973,13 +1065,23 @@ pub fn sync_registry_for_target_platform(
         .with_context(|| format!("failed to access manifest {}", options.manifest.display()))?;
     let executable = resolve_depos_executable(options.executable.as_deref())?;
 
-    let _root_lock = lock_depos_root(&depos_root)?;
     let requests = parse_manifest(&manifest)?;
-    rebuild_embedded_depofile_catalog(&depos_root, &requests)?;
-    let catalog = load_catalog(&depos_root)?;
-    let mut selected = resolve_requests(&catalog, &requests)?;
-    apply_target_platform(&mut selected, target_platform)?;
-    let variant = variant_for_selected_packages(&selected, target_platform)?;
+    // Stage the embedded catalog without the root lock, then hold the root
+    // lock only to publish it and resolve against it. Materialization reads
+    // nothing from the shared catalog afterwards (the DepoFile identities are
+    // captured here), so other syncs can publish their own catalogs and
+    // materialize unrelated packages while this one builds.
+    let staged_catalog = stage_embedded_depofile_catalog(&depos_root, &requests)?;
+    let (selected, variant, registered_depofiles) = {
+        let _root_lock = lock_depos_root(&depos_root)?;
+        publish_embedded_depofile_catalog(&depos_root, staged_catalog)?;
+        let catalog = load_catalog(&depos_root)?;
+        let mut selected = resolve_requests(&catalog, &requests)?;
+        apply_target_platform(&mut selected, target_platform)?;
+        let variant = variant_for_selected_packages(&selected, target_platform)?;
+        let registered_depofiles = capture_registered_depofiles(&depos_root, &selected)?;
+        (selected, variant, registered_depofiles)
+    };
     let variant_root = depos_root.join("store").join(&variant);
     fs::create_dir_all(&variant_root)
         .with_context(|| format!("failed to create {}", variant_root.display()))?;
@@ -993,7 +1095,13 @@ pub fn sync_registry_for_target_platform(
             registry_dir.display()
         )
     })?;
-    materialize_local_packages(&depos_root, &variant, &selected, &executable)?;
+    materialize_local_packages(
+        &depos_root,
+        &variant,
+        &selected,
+        &executable,
+        registered_depofiles,
+    )?;
     ensure_builtin_package_roots(&depos_root, &variant, &selected)?;
     validate_materialized_packages(&depos_root, &variant, &selected)?;
 
@@ -1001,21 +1109,20 @@ pub fn sync_registry_for_target_platform(
     let targets_file = registry_dir.join("targets.cmake");
     let lock_file = registry_dir.join("lock.cmake");
 
-    fs::write(
+    // Another sync of the same manifest profile may write these files at the
+    // same time; replace each one whole so CMake never reads a torn file.
+    write_file_atomically(
         &validate_file,
-        render_validate_cmake(&depos_root, &variant, &selected),
-    )
-    .with_context(|| format!("failed to write {}", validate_file.display()))?;
-    fs::write(
+        render_validate_cmake(&depos_root, &variant, &selected).as_bytes(),
+    )?;
+    write_file_atomically(
         &targets_file,
-        render_targets_cmake(&depos_root, &variant, &validate_file, &selected)?,
-    )
-    .with_context(|| format!("failed to write {}", targets_file.display()))?;
-    fs::write(
+        render_targets_cmake(&depos_root, &variant, &validate_file, &selected)?.as_bytes(),
+    )?;
+    write_file_atomically(
         &lock_file,
-        render_lock_cmake(&depos_root, &manifest, &variant, &registry_dir, &selected),
-    )
-    .with_context(|| format!("failed to write {}", lock_file.display()))?;
+        render_lock_cmake(&depos_root, &manifest, &variant, &registry_dir, &selected).as_bytes(),
+    )?;
 
     Ok(RegistryOutput {
         registry_dir,
@@ -1127,13 +1234,15 @@ fn materialize_local_packages(
     variant: &str,
     selected: &[ResolvedPackage],
     executable: &Path,
+    registered_depofiles: BTreeMap<String, RegisteredDepofile>,
 ) -> Result<()> {
     for package in selected.iter().filter(|package| {
         package.spec.origin == PackageOrigin::Local && package.spec.needs_command_pipeline()
     }) {
         validate_supported_command_pipeline(&package.spec)?;
     }
-    let cache_inputs = MaterializationCacheInputs::resolve(selected, executable)?;
+    let cache_inputs =
+        MaterializationCacheInputs::resolve(selected, executable, registered_depofiles)?;
     for layer in local_materialization_layers(selected)? {
         if layer.len() == 1 {
             materialize_one_local_package(
@@ -1196,7 +1305,11 @@ fn materialize_local_packages(
 }
 
 impl MaterializationCacheInputs {
-    fn resolve(selected: &[ResolvedPackage], executable: &Path) -> Result<Self> {
+    fn resolve(
+        selected: &[ResolvedPackage],
+        executable: &Path,
+        registered_depofiles: BTreeMap<String, RegisteredDepofile>,
+    ) -> Result<Self> {
         let engine = materialization_engine_identity(executable)?;
         let mut toolchain_inputs = BTreeMap::new();
         for value in selected
@@ -1212,7 +1325,19 @@ impl MaterializationCacheInputs {
         Ok(Self {
             engine,
             toolchain_inputs,
+            registered_depofiles,
         })
+    }
+
+    fn registered_depofile(&self, spec: &PackageSpec) -> Result<&RegisteredDepofile> {
+        self.registered_depofiles
+            .get(&spec.package_id())
+            .with_context(|| {
+                format!(
+                    "missing registered DepoFile identity for '{}'",
+                    spec.package_id()
+                )
+            })
     }
 
     fn for_package<'a>(&'a self, spec: &PackageSpec) -> Result<Vec<&'a ToolchainInputIdentity>> {
@@ -1264,7 +1389,19 @@ fn materialize_one_local_package(
     executable: &Path,
     cache_inputs: &MaterializationCacheInputs,
 ) -> Result<()> {
-    let _package_lock = lock_package_variant(depos_root, variant, &package.spec)?;
+    // Lock order: this package's store, its source tree, then shared locks on
+    // the stores the build reads. Another process materializing the same
+    // package waits here, then finds the store current and reuses it.
+    let _package_lock =
+        lock_package_variant(depos_root, variant, &package.spec, LockMode::Exclusive)?;
+    let _source_lock = lock_package_source(
+        depos_root,
+        &package.spec.name,
+        &package.spec.namespace,
+        &package.spec.version,
+    )?;
+    let _dependency_locks = lock_dependency_stores(depos_root, variant, selected, &package.spec)?;
+    let depofile = cache_inputs.registered_depofile(&package.spec)?;
     let store_root = package_store_root(depos_root, variant, &package.spec);
     fs::create_dir_all(&store_root)
         .with_context(|| format!("failed to create {}", store_root.display()))?;
@@ -1278,19 +1415,95 @@ fn materialize_one_local_package(
         cache_inputs,
     ) {
         Ok(message) => {
-            write_materialization_status(depos_root, &package.spec, PackageState::Green, message)?;
+            write_materialization_status(
+                depos_root,
+                &package.spec,
+                &depofile.path,
+                PackageState::Green,
+                message,
+            )?;
             Ok(())
         }
         Err(error) => {
             write_materialization_status(
                 depos_root,
                 &package.spec,
+                &depofile.path,
                 PackageState::Failed,
                 error.to_string(),
             )?;
             Err(error)
         }
     }
+}
+
+/// Takes shared variant locks on every store `spec`'s build can read: its
+/// transitive dependencies. A concurrent sync with different inputs then waits
+/// to rebuild one of them in place until this build finishes.
+fn lock_dependency_stores(
+    depos_root: &Path,
+    variant: &str,
+    selected: &[ResolvedPackage],
+    spec: &PackageSpec,
+) -> Result<Vec<AdvisoryLock>> {
+    // Collect the transitive dependencies with each one's height (longest
+    // dependency chain beneath it). Locking in descending height takes every
+    // dependent before its own dependencies, the same direction in which
+    // every other holder waits, so the waits follow the acyclic package graph.
+    fn height(
+        selected: &[ResolvedPackage],
+        spec: &PackageSpec,
+        heights: &mut BTreeMap<String, (usize, PackageSpec)>,
+    ) -> Result<usize> {
+        if let Some((height, _)) = heights.get(&spec.package_id()) {
+            return Ok(*height);
+        }
+        let mut own = 0;
+        for dependency in resolve_dependency_specs(selected, spec)? {
+            own = own.max(height(selected, &dependency, heights)? + 1);
+        }
+        heights.insert(spec.package_id(), (own, spec.clone()));
+        Ok(own)
+    }
+    let mut heights = BTreeMap::new();
+    for dependency in resolve_dependency_specs(selected, spec)? {
+        height(selected, &dependency, &mut heights)?;
+    }
+    let mut order = heights.into_values().collect::<Vec<_>>();
+    order.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.package_id().cmp(&right.1.package_id()))
+    });
+    order
+        .iter()
+        .map(|(_, dependency)| {
+            lock_package_variant(depos_root, variant, dependency, LockMode::Shared)
+        })
+        .collect()
+}
+
+fn capture_registered_depofiles(
+    depos_root: &Path,
+    selected: &[ResolvedPackage],
+) -> Result<BTreeMap<String, RegisteredDepofile>> {
+    let mut captured = BTreeMap::new();
+    for package in selected {
+        if package.spec.origin != PackageOrigin::Local {
+            continue;
+        }
+        let spec = &package.spec;
+        let path = resolve_registered_depofile_path(
+            depos_root,
+            &spec.name,
+            &spec.namespace,
+            &spec.version,
+        )?;
+        let sha256 = hash_file_sha256(&path)?;
+        captured.insert(spec.package_id(), RegisteredDepofile { path, sha256 });
+    }
+    Ok(captured)
 }
 
 fn local_materialization_layers<'a>(
@@ -1389,6 +1602,11 @@ fn ensure_builtin_package_roots(
         if package_exports_present(&package.spec, &package_root, None)? {
             continue;
         }
+        let _package_lock =
+            lock_package_variant(depos_root, variant, &package.spec, LockMode::Exclusive)?;
+        if package_exports_present(&package.spec, &package_root, None)? {
+            continue;
+        }
         if !package_exports_present(&package.spec, &legacy_root, None)? {
             continue;
         }
@@ -1450,6 +1668,11 @@ fn seed_builtin_package_roots(
             continue;
         }
         let package_root = package_store_root(depos_root, variant, &package.spec);
+        if package_exports_present(&package.spec, &package_root, None)? {
+            continue;
+        }
+        let _package_lock =
+            lock_package_variant(depos_root, variant, &package.spec, LockMode::Exclusive)?;
         if package_exports_present(&package.spec, &package_root, None)? {
             continue;
         }
@@ -1572,7 +1795,8 @@ fn materialize_local_package(
         &spec.version,
         variant,
     )?;
-    let depofile_hash = registered_depofile_hash(depos_root, spec)?;
+    let depofile = cache_inputs.registered_depofile(spec)?;
+    let depofile_hash = depofile.sha256.clone();
     let dependency_specs = resolve_dependency_specs(selected, spec)?;
     let dependency_keys = dependency_materialization_keys(depos_root, &dependency_specs, variant)?;
     let resolved_source = resolve_package_source(depos_root, spec, &mut log)?;
@@ -1614,7 +1838,7 @@ fn materialize_local_package(
     // first so a rebuild that stops partway can never leave a mixed store that
     // a later run with the previous inputs accepts as current.
     remove_materialization_state(depos_root, spec, variant)?;
-    prepare_package_source(&resolved_source.preparation, &mut log)?;
+    prepare_package_source(&resolved_source.preparation, SourceUse::Build, &mut log)?;
     let source_root = resolve_source_root(&resolved_source.source_root, spec)?;
     write_source_provenance(depos_root, spec, &resolved_source.provenance)?;
     let materialize_result = if !spec.needs_command_pipeline() {
@@ -1664,7 +1888,13 @@ fn materialize_local_package(
             store_root.display()
         );
         write_materialization_log(depos_root, spec, &log)?;
-        write_materialization_status(depos_root, spec, PackageState::Failed, message.clone())?;
+        write_materialization_status(
+            depos_root,
+            spec,
+            &depofile.path,
+            PackageState::Failed,
+            message.clone(),
+        )?;
         bail!("{message}");
     }
 
@@ -1757,10 +1987,11 @@ fn resolve_package_source(
                 provenance: SourceProvenance {
                     source_ref: Some(url.clone()),
                     source_commit: None,
-                    source_digest: Some(archive_digest),
+                    source_digest: Some(archive_digest.clone()),
                 },
                 preparation: SourcePreparationPlan::Url {
                     archive_path,
+                    archive_digest,
                     source_root: download_root.join("src"),
                 },
             })
@@ -1768,7 +1999,13 @@ fn resolve_package_source(
     }
 }
 
-fn prepare_package_source(preparation: &SourcePreparationPlan, log: &mut String) -> Result<()> {
+/// Brings a package's download tree to its pinned contents. Callers hold the
+/// package's source lock for as long as they use the tree.
+fn prepare_package_source(
+    preparation: &SourcePreparationPlan,
+    source_use: SourceUse,
+    log: &mut String,
+) -> Result<()> {
     match preparation {
         SourcePreparationPlan::Git {
             source_root,
@@ -1777,8 +2014,9 @@ fn prepare_package_source(preparation: &SourcePreparationPlan, log: &mut String)
         } => prepare_git_source(source_root, desired_commit, *submodules_recursive, log),
         SourcePreparationPlan::Url {
             archive_path,
+            archive_digest,
             source_root,
-        } => prepare_url_source(archive_path, source_root, log),
+        } => prepare_url_source_tree(archive_path, archive_digest, source_root, source_use, log),
     }
 }
 
@@ -2046,12 +2284,8 @@ fn execute_linux_namespaced_command_pipeline(
         .join(&spec.name)
         .join(&spec.namespace)
         .join(&spec.version);
-    if runtime_package_root.exists() {
-        fs::remove_dir_all(&runtime_package_root)
-            .with_context(|| format!("failed to remove {}", runtime_package_root.display()))?;
-    }
-    fs::create_dir_all(&runtime_package_root)
-        .with_context(|| format!("failed to create {}", runtime_package_root.display()))?;
+    // Exclusive to this (variant, package) under its variant lock.
+    reset_scratch_directory(&runtime_package_root)?;
     let container_root = prepare_command_container_root(
         depos_root,
         &runtime_root_prefix,
@@ -2182,12 +2416,8 @@ fn execute_linux_host_staged_system_pipeline(
         .join(&spec.name)
         .join(&spec.namespace)
         .join(&spec.version);
-    if runtime_package_root.exists() {
-        fs::remove_dir_all(&runtime_package_root)
-            .with_context(|| format!("failed to remove {}", runtime_package_root.display()))?;
-    }
-    fs::create_dir_all(&runtime_package_root)
-        .with_context(|| format!("failed to create {}", runtime_package_root.display()))?;
+    // Exclusive to this (variant, package) under its variant lock.
+    reset_scratch_directory(&runtime_package_root)?;
 
     let job_root = runtime_package_root.join("job");
     let cache_root = runtime_package_root.join("cache");
@@ -2304,12 +2534,8 @@ fn execute_command_pipeline(
         .join(&spec.name)
         .join(&spec.namespace)
         .join(&spec.version);
-    if runtime_package_root.exists() {
-        fs::remove_dir_all(&runtime_package_root)
-            .with_context(|| format!("failed to remove {}", runtime_package_root.display()))?;
-    }
-    fs::create_dir_all(&runtime_package_root)
-        .with_context(|| format!("failed to create {}", runtime_package_root.display()))?;
+    // Exclusive to this (variant, package) under its variant lock.
+    reset_scratch_directory(&runtime_package_root)?;
 
     let job_root = runtime_package_root.join("job");
     let cache_root = runtime_package_root.join("cache");
@@ -4304,25 +4530,36 @@ fn git_source_identity(url: &str) -> String {
 }
 
 fn ensure_git_clone(url: &str, source_root: &Path, log: &mut String) -> Result<bool> {
-    if source_root.exists() {
-        if is_git_worktree(source_root) && git_remote_matches_url(source_root, url)? {
-            return Ok(false);
-        }
-        fs::remove_dir_all(source_root)
-            .with_context(|| format!("failed to remove {}", source_root.display()))?;
+    if source_root.exists()
+        && is_git_worktree(source_root)
+        && git_remote_matches_url(source_root, url)?
+    {
+        return Ok(false);
     }
-    if let Some(parent) = source_root.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
+    // Clone into a private sibling and rename it into place, so the source
+    // root is only ever absent or a complete clone.
+    remove_stale_scratch_siblings(source_root);
+    let staging_root = create_private_sibling_dir(source_root, "staging")?;
     let clone_source = git_source_command_argument(url);
-    run_command(
+    let result = run_command(
         log,
         None,
         "git",
-        vec!["clone".to_string(), clone_source, display_path(source_root)],
+        vec![
+            "clone".to_string(),
+            clone_source,
+            display_path(&staging_root),
+        ],
         Some(source_root),
-    )?;
+    )
+    .and_then(|()| {
+        set_directory_mode(&staging_root, 0o755)?;
+        replace_directory_atomically(&staging_root, source_root)
+    });
+    if let Err(error) = result {
+        let _ = remove_existing_path(&staging_root);
+        return Err(error);
+    }
     Ok(true)
 }
 
@@ -4618,7 +4855,7 @@ fn publish_downloaded_archive(temporary: &Path, archive_path: &Path) -> Result<(
                     archive_path.display()
                 );
             }
-            Some(unused_zip_backup_path(archive_path)?)
+            Some(unused_backup_path(archive_path)?)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
@@ -4674,12 +4911,57 @@ fn publish_downloaded_archive(temporary: &Path, archive_path: &Path) -> Result<(
     Ok(())
 }
 
+/// Marks a source tree as an unmodified extraction of the archive whose
+/// digest it holds. It sits beside the tree, never inside it.
+fn pristine_source_marker(source_root: &Path) -> PathBuf {
+    let name = source_root
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("source"))
+        .to_string_lossy();
+    source_root.with_file_name(format!(".{name}.depos-pristine"))
+}
+
+/// Prepares a URL source tree, reusing an existing extraction when it is
+/// still a pristine copy of the same archive. A build may write into the tree,
+/// so preparing for a build clears the pristine mark first; the next use
+/// extracts afresh.
+fn prepare_url_source_tree(
+    archive_path: &Path,
+    archive_digest: &str,
+    source_root: &Path,
+    source_use: SourceUse,
+    log: &mut String,
+) -> Result<()> {
+    let marker = pristine_source_marker(source_root);
+    let pristine = fs::read_to_string(&marker)
+        .is_ok_and(|recorded| recorded.trim() == archive_digest)
+        && fs::symlink_metadata(source_root).is_ok_and(|metadata| metadata.file_type().is_dir());
+    if pristine {
+        log.push_str(&format!(
+            "reuse extracted url archive {} at {}\n",
+            archive_path.display(),
+            source_root.display()
+        ));
+    } else {
+        remove_existing_path(&marker)?;
+        remove_stale_scratch_siblings(source_root);
+        prepare_url_source(archive_path, source_root, log)?;
+        write_file_atomically(&marker, format!("{archive_digest}\n").as_bytes())?;
+    }
+    if source_use == SourceUse::Build {
+        remove_existing_path(&marker)?;
+    }
+    Ok(())
+}
+
+/// Extracts an archive into a private staging directory and renames the
+/// complete tree over `source_root`.
 fn prepare_url_source(archive_path: &Path, source_root: &Path, log: &mut String) -> Result<()> {
     let archive_kind = archive_kind(archive_path)?;
     if archive_kind == ArchiveKind::Zip {
         let (mut archive, entries) =
             open_validated_zip_archive(archive_path, DEPENDENCY_ZIP_LIMITS)?;
-        let staging_root = create_zip_staging_root(source_root)?;
+        let staging_root = create_private_sibling_dir(source_root, "staging")?;
         log.push_str(&format!(
             "extract url archive {} -> {}\n",
             archive_path.display(),
@@ -4695,42 +4977,47 @@ fn prepare_url_source(archive_path: &Path, source_root: &Path, log: &mut String)
             let _ = remove_existing_path(&staging_root);
             return Err(error);
         }
-        if let Err(error) = publish_zip_source_tree(&staging_root, source_root) {
+        if let Err(error) = replace_directory_atomically(&staging_root, source_root) {
             let _ = remove_existing_path(&staging_root);
             return Err(error);
         }
         return Ok(());
     }
 
-    if source_root.exists() {
-        fs::remove_dir_all(source_root)
-            .with_context(|| format!("failed to remove {}", source_root.display()))?;
-    }
-    fs::create_dir_all(source_root)
-        .with_context(|| format!("failed to create {}", source_root.display()))?;
+    let archive_arg = archive_path
+        .to_str()
+        .ok_or_else(|| anyhow!("non-utf8 archive path {}", archive_path.display()))?;
+    let staging_root = create_private_sibling_dir(source_root, "staging")?;
     log.push_str(&format!(
         "extract url archive {} -> {}\n",
         archive_path.display(),
-        source_root.display()
+        staging_root.display()
     ));
-    run_command(
-        log,
-        None,
-        "tar",
-        [
-            "--no-same-owner",
-            "-xf",
-            archive_path
-                .to_str()
-                .ok_or_else(|| anyhow!("non-utf8 archive path {}", archive_path.display()))?,
-            "-C",
-            source_root
-                .to_str()
-                .ok_or_else(|| anyhow!("non-utf8 source path {}", source_root.display()))?,
-            "--strip-components=1",
-        ],
-        None,
-    )?;
+    let result = staging_root
+        .to_str()
+        .ok_or_else(|| anyhow!("non-utf8 source path {}", staging_root.display()))
+        .and_then(|staging_arg| {
+            run_command(
+                log,
+                None,
+                "tar",
+                [
+                    "--no-same-owner",
+                    "-xf",
+                    archive_arg,
+                    "-C",
+                    staging_arg,
+                    "--strip-components=1",
+                ],
+                None,
+            )
+        })
+        .and_then(|()| set_directory_mode(&staging_root, 0o755))
+        .and_then(|()| replace_directory_atomically(&staging_root, source_root));
+    if let Err(error) = result {
+        let _ = remove_existing_path(&staging_root);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -5453,37 +5740,51 @@ fn ensure_zip_directory(source_root: &Path, relative: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_zip_staging_root(source_root: &Path) -> Result<PathBuf> {
-    let parent = source_root
+/// A name for private scratch state that no other process or thread picks:
+/// the process id plus a random value.
+fn unique_scratch_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default(),
+    );
+    format!("{}-{:016x}", std::process::id(), hasher.finish())
+}
+
+fn scratch_sibling_path(path: &Path, purpose: &str) -> Result<PathBuf> {
+    let parent = path
         .parent()
-        .with_context(|| format!("ZIP source root '{}' has no parent", source_root.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create ZIP source parent {}", parent.display()))?;
-    let name = source_root
+        .with_context(|| format!("'{}' has no parent directory", path.display()))?;
+    let name = path
         .file_name()
         .unwrap_or_else(|| OsStr::new("source"))
         .to_string_lossy();
-    for attempt in 0..1_024_u32 {
-        let candidate = parent.join(format!(
-            ".{name}.depos-staging-{}-{attempt}",
-            std::process::id()
-        ));
+    Ok(parent.join(format!(
+        ".{name}.depos-{purpose}-{}",
+        unique_scratch_suffix()
+    )))
+}
+
+/// Creates a private (0700) directory beside `path`, on the same filesystem so
+/// it can later be renamed over `path`.
+fn create_private_sibling_dir(path: &Path, purpose: &str) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("'{}' has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    for _ in 0..1_024_u32 {
+        let candidate = scratch_sibling_path(path, purpose)?;
         match fs::create_dir(&candidate) {
             Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(error) =
-                        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))
-                    {
-                        let _ = fs::remove_dir(&candidate);
-                        return Err(error).with_context(|| {
-                            format!(
-                                "failed to secure ZIP staging directory {}",
-                                candidate.display()
-                            )
-                        });
-                    }
+                if let Err(error) = set_directory_mode(&candidate, 0o700) {
+                    let _ = fs::remove_dir(&candidate);
+                    return Err(error);
                 }
                 return Ok(candidate);
             }
@@ -5491,7 +5792,7 @@ fn create_zip_staging_root(source_root: &Path) -> Result<PathBuf> {
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
-                        "failed to create ZIP staging directory {}",
+                        "failed to create {purpose} directory {}",
                         candidate.display()
                     )
                 });
@@ -5499,88 +5800,160 @@ fn create_zip_staging_root(source_root: &Path) -> Result<PathBuf> {
         }
     }
     bail!(
-        "unable to allocate a private ZIP staging directory beside '{}'",
-        source_root.display()
+        "unable to allocate a private {purpose} directory beside '{}'",
+        path.display()
     )
 }
 
-fn unused_zip_backup_path(source_root: &Path) -> Result<PathBuf> {
-    let parent = source_root
-        .parent()
-        .with_context(|| format!("ZIP source root '{}' has no parent", source_root.display()))?;
-    let name = source_root
-        .file_name()
-        .unwrap_or_else(|| OsStr::new("source"))
-        .to_string_lossy();
-    for attempt in 0..1_024_u32 {
-        let candidate = parent.join(format!(
-            ".{name}.depos-previous-{}-{attempt}",
-            std::process::id()
-        ));
+fn set_directory_mode(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("failed to set permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+/// Removes scratch trees a crashed process left beside `path`. Callers hold
+/// the lock that guards `path`; every process that creates these siblings
+/// holds it too, so none of them is in use.
+fn remove_stale_scratch_siblings(path: &Path) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let name = name.to_string_lossy();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if ["staging", "previous", "trash"]
+            .iter()
+            .any(|purpose| entry_name.starts_with(&format!(".{name}.depos-{purpose}-")))
+        {
+            discard_tree(&entry.path());
+        }
+    }
+}
+
+/// Removes a tree that is already out of every live path. A failure only
+/// leaves garbage behind, so it is reported rather than returned.
+fn discard_tree(path: &Path) {
+    if let Err(error) = remove_existing_path(path) {
+        eprintln!(
+            "depos: warning: failed to remove {}: {error:#}",
+            path.display()
+        );
+    }
+}
+
+/// Empties a scratch directory the caller holds the lock for. The old tree is
+/// renamed out of the way first, so a slow or failed removal can never leave a
+/// half-deleted tree at `path`.
+fn reset_scratch_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let trash = scratch_sibling_path(path, "trash")?;
+            fs::rename(path, &trash).with_context(|| {
+                format!(
+                    "failed to move {} aside to {}",
+                    path.display(),
+                    trash.display()
+                )
+            })?;
+            discard_tree(&trash);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    }
+    remove_stale_scratch_siblings(path);
+    fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))
+}
+
+/// Writes `contents` to a private sibling file and renames it over `path`, so
+/// readers see either the old or the new file, never a torn one.
+fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    let temporary = scratch_sibling_path(path, "write")?;
+    let result = fs::write(&temporary, contents)
+        .with_context(|| format!("failed to write {}", temporary.display()))
+        .and_then(|()| {
+            fs::rename(&temporary, path)
+                .with_context(|| format!("failed to write {}", path.display()))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn unused_backup_path(path: &Path) -> Result<PathBuf> {
+    for _ in 0..1_024_u32 {
+        let candidate = scratch_sibling_path(path, "previous")?;
         match fs::symlink_metadata(&candidate) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
             Ok(_) => {}
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("failed to inspect ZIP backup path {}", candidate.display())
+                    format!("failed to inspect backup path {}", candidate.display())
                 });
             }
         }
     }
     bail!(
-        "unable to allocate a ZIP backup path beside '{}'",
-        source_root.display()
+        "unable to allocate a backup path beside '{}'",
+        path.display()
     )
 }
 
-fn publish_zip_source_tree(staging_root: &Path, source_root: &Path) -> Result<()> {
-    let parent = source_root
+/// Renames a complete staged tree over `destination`. The previous tree is
+/// renamed aside first and restored if the install fails, so `destination` is
+/// always either the previous tree or the new one.
+fn replace_directory_atomically(staging_root: &Path, destination: &Path) -> Result<()> {
+    let parent = destination
         .parent()
-        .with_context(|| format!("ZIP source root '{}' has no parent", source_root.display()))?;
-    let previous_metadata = match fs::symlink_metadata(source_root) {
+        .with_context(|| format!("'{}' has no parent directory", destination.display()))?;
+    let previous_metadata = match fs::symlink_metadata(destination) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to inspect ZIP source root {}",
-                    source_root.display()
-                )
-            });
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", destination.display()));
         }
     };
     if previous_metadata
         .as_ref()
         .is_some_and(|metadata| !metadata.file_type().is_dir() || metadata.file_type().is_symlink())
     {
-        bail!(
-            "ZIP source root '{}' must be a real directory",
-            source_root.display()
-        );
+        bail!("'{}' must be a real directory", destination.display());
     }
 
     let backup = previous_metadata
         .is_some()
-        .then(|| unused_zip_backup_path(source_root))
+        .then(|| unused_backup_path(destination))
         .transpose()?;
     if let Some(backup) = &backup {
-        fs::rename(source_root, backup).with_context(|| {
+        fs::rename(destination, backup).with_context(|| {
             format!(
-                "failed to preserve prior ZIP source tree '{}' as '{}'",
-                source_root.display(),
+                "failed to preserve prior tree '{}' as '{}'",
+                destination.display(),
                 backup.display()
             )
         })?;
         sync_directory(parent)?;
     }
 
-    if let Err(install_error) = fs::rename(staging_root, source_root) {
+    if let Err(install_error) = fs::rename(staging_root, destination) {
         if let Some(backup) = &backup {
-            if let Err(rollback_error) = fs::rename(backup, source_root) {
+            if let Err(rollback_error) = fs::rename(backup, destination) {
                 bail!(
-                    "failed to publish ZIP source tree '{}' to '{}': {}; rollback from '{}' also failed: {}",
+                    "failed to publish '{}' to '{}': {}; rollback from '{}' also failed: {}",
                     staging_root.display(),
-                    source_root.display(),
+                    destination.display(),
                     install_error,
                     backup.display(),
                     rollback_error
@@ -5590,22 +5963,16 @@ fn publish_zip_source_tree(staging_root: &Path, source_root: &Path) -> Result<()
         }
         return Err(install_error).with_context(|| {
             format!(
-                "failed to publish ZIP source tree '{}' to '{}'",
+                "failed to publish '{}' to '{}'",
                 staging_root.display(),
-                source_root.display()
+                destination.display()
             )
         });
     }
     sync_directory(parent)?;
 
     if let Some(backup) = backup {
-        remove_existing_path(&backup).with_context(|| {
-            format!(
-                "failed to remove prior ZIP source tree {}",
-                backup.display()
-            )
-        })?;
-        sync_directory(parent)?;
+        discard_tree(&backup);
     }
     Ok(())
 }
@@ -6568,12 +6935,6 @@ fn package_exports_present(
     Ok(true)
 }
 
-fn registered_depofile_hash(depos_root: &Path, spec: &PackageSpec) -> Result<String> {
-    let path =
-        resolve_registered_depofile_path(depos_root, &spec.name, &spec.namespace, &spec.version)?;
-    hash_file_sha256(&path)
-}
-
 fn dependency_materialization_keys(
     depos_root: &Path,
     dependency_specs: &[PackageSpec],
@@ -6695,6 +7056,7 @@ fn materialization_is_current(
 fn write_materialization_status(
     depos_root: &Path,
     spec: &PackageSpec,
+    depofile: &Path,
     state: PackageState,
     message: String,
 ) -> Result<()> {
@@ -6707,12 +7069,7 @@ fn write_materialization_status(
         lazy: spec.lazy,
         system_libs: spec.system_libs.clone(),
         state,
-        depofile: resolve_registered_depofile_path(
-            depos_root,
-            &spec.name,
-            &spec.namespace,
-            &spec.version,
-        )?,
+        depofile: depofile.to_path_buf(),
         message,
         source_ref: provenance.source_ref,
         source_commit: provenance.source_commit,
@@ -7270,6 +7627,35 @@ pub fn unregister_depofile(options: &UnregisterOptions) -> Result<()> {
         &options.namespace,
         &options.version,
     )?;
+    // Wait for any sync still materializing or fetching this package, in the
+    // same order a sync takes these locks.
+    let mut _package_locks = Vec::new();
+    let locked_variants = export_manifests
+        .iter()
+        .map(|export_manifest| export_manifest.variant.as_str())
+        .collect::<BTreeSet<_>>();
+    for variant in locked_variants {
+        _package_locks.push(acquire_lock(
+            &package_variant_lock_path(
+                &depos_root,
+                variant,
+                &options.name,
+                &options.namespace,
+                &options.version,
+            ),
+            &format!(
+                "{}[{}]@{} in store variant {}",
+                options.name, options.namespace, options.version, variant
+            ),
+            LockMode::Exclusive,
+        )?);
+    }
+    _package_locks.push(lock_package_source(
+        &depos_root,
+        &options.name,
+        &options.namespace,
+        &options.version,
+    )?);
     let export_root = depos_root.join(".run").join("exports");
     for export_manifest in &export_manifests {
         confined_existing_parent(&depos_root, &export_root, &export_manifest.path)?;
@@ -8691,11 +9077,35 @@ fn load_catalog(depos_root: &Path) -> Result<Vec<PackageSpec>> {
     Ok(catalog)
 }
 
-fn rebuild_embedded_depofile_catalog(depos_root: &Path, requests: &[PackageRequest]) -> Result<()> {
-    let embedded_root = embedded_depofiles_root(depos_root);
-    remove_existing_path(&embedded_root)?;
+/// An embedded DepoFile catalog built in a private directory beside the live
+/// one. Dropping it without publishing removes the directory.
+struct StagedEmbeddedCatalog {
+    root: Option<PathBuf>,
+}
+
+impl Drop for StagedEmbeddedCatalog {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            let _ = remove_existing_path(&root);
+        }
+    }
+}
+
+/// Builds the embedded DepoFile catalog for `requests` in a private staging
+/// directory. Fetching and extracting each source takes only that package's
+/// source lock, so concurrent syncs stage their catalogs in parallel and
+/// never read a catalog another sync is halfway through rebuilding.
+fn stage_embedded_depofile_catalog(
+    depos_root: &Path,
+    requests: &[PackageRequest],
+) -> Result<StagedEmbeddedCatalog> {
+    let live_root = embedded_depofiles_root(depos_root);
+    let staging_root = create_private_sibling_dir(&live_root, "staging")?;
+    let staged = StagedEmbeddedCatalog {
+        root: Some(staging_root.clone()),
+    };
     if requests.is_empty() {
-        return Ok(());
+        return Ok(staged);
     }
 
     let mut catalog = builtin_catalog();
@@ -8707,8 +9117,26 @@ fn rebuild_embedded_depofile_catalog(depos_root: &Path, requests: &[PackageReque
             request,
             &mut catalog,
             &mut hydrated,
-            &embedded_root,
+            &staging_root,
         )?;
+    }
+    Ok(staged)
+}
+
+/// Replaces the live embedded catalog with a staged one. Callers hold the root
+/// lock, which every reader of the live catalog also holds.
+fn publish_embedded_depofile_catalog(
+    depos_root: &Path,
+    mut staged: StagedEmbeddedCatalog,
+) -> Result<()> {
+    let staging_root = staged
+        .root
+        .take()
+        .context("embedded DepoFile catalog was already published")?;
+    let live_root = embedded_depofiles_root(depos_root);
+    if let Err(error) = replace_directory_atomically(&staging_root, &live_root) {
+        let _ = remove_existing_path(&staging_root);
+        return Err(error);
     }
     Ok(())
 }
@@ -8749,15 +9177,22 @@ fn hydrate_embedded_depofiles_for_spec(
 
     if spec.fetch.is_some() {
         let mut log = String::new();
-        let resolved_source = resolve_package_source(depos_root, spec, &mut log)?;
-        prepare_package_source(&resolved_source.preparation, &mut log)?;
-        copy_embedded_depofiles_into_catalog(
-            depos_root,
-            spec,
-            &resolved_source.source_root,
-            embedded_root,
-        )?;
-        *catalog = load_catalog(depos_root)?;
+        {
+            let _source_lock =
+                lock_package_source(depos_root, &spec.name, &spec.namespace, &spec.version)?;
+            let resolved_source = resolve_package_source(depos_root, spec, &mut log)?;
+            prepare_package_source(&resolved_source.preparation, SourceUse::ReadOnly, &mut log)?;
+            copy_embedded_depofiles_into_catalog(
+                depos_root,
+                spec,
+                &resolved_source.source_root,
+                embedded_root,
+            )?;
+        }
+        let mut reloaded = builtin_catalog();
+        reloaded.extend(load_local_depofiles(depos_root)?);
+        reloaded.extend(load_registered_depofiles_from_root(embedded_root)?);
+        *catalog = reloaded;
     }
 
     let by_key = group_catalog_by_key(catalog);
