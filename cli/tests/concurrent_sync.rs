@@ -365,3 +365,91 @@ EOF\n",
         describe(&outputs)
     );
 }
+
+/// Each build tree bootstraps its own copy of the same depos release, so
+/// byte-identical engines at different paths must share one store. A
+/// different engine binary must still rebuild it.
+#[test]
+fn identical_engines_at_different_paths_share_one_store() {
+    let temp = tempfile::tempdir().expect("create temp root");
+    let base = fs::canonicalize(temp.path()).expect("canonical temp root");
+    let root = base.join("depos-root");
+    fs::create_dir_all(root.join("depofiles")).expect("create depofiles root");
+
+    let engine_bytes = fs::read(depos_executable()).expect("read depos executable");
+    let install_engine = |relative: &str, bytes: &[u8]| {
+        let path = base.join(relative);
+        write(&path, bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("make engine executable");
+        }
+        path
+    };
+    let first_engine = install_engine("build-one/depos-bootstrap/bin/depos", &engine_bytes);
+    let second_engine = install_engine("build-two/depos-bootstrap/bin/depos", &engine_bytes);
+    // Trailing bytes change the engine's identity without changing behavior.
+    let mut different_bytes = engine_bytes.clone();
+    different_bytes.extend_from_slice(b"\ndepos-different-engine\n");
+    let different_engine =
+        install_engine("build-three/depos-bootstrap/bin/depos", &different_bytes);
+
+    let tree = base.join("upstreams/engine_reuse-1.0.0");
+    write(&tree.join("README"), "engine reuse\n");
+    let archive = base.join("upstreams/engine_reuse-1.0.0.tar");
+    let mut builder = Builder::new(fs::File::create(&archive).expect("create archive"));
+    builder
+        .append_dir_all("engine_reuse-1.0.0", &tree)
+        .expect("append source tree");
+    builder.finish().expect("finish archive");
+    write(
+        &root.join("depofiles/local/engine_reuse/release/1.0.0/main.DepoFile"),
+        format!(
+            "NAME engine_reuse\nVERSION 1.0.0\nSYSTEM_LIBS NEVER\nSOURCE URL file://{archive}\nBUILD_SYSTEM MANUAL\nARTIFACT share/engine_reuse/build.txt\nMANUAL_INSTALL_SH <<'EOF'\n\
+mkdir -p \"$DEPO_PREFIX/share/engine_reuse\"\n\
+printf 'nonce=%s-%s\\n' \"$$\" \"$(date +%s)$RANDOM\" > \"$DEPO_PREFIX/share/engine_reuse/build.txt\"\n\
+EOF\n",
+            archive = archive.display()
+        ),
+    );
+    let manifest = root.join("manifests/engine_reuse.cmake");
+    write(&manifest, "depos_require(engine_reuse VERSION 1.0.0)\n");
+
+    let sync_with = |engine: &Path| {
+        let output = Command::new(engine)
+            .arg("sync")
+            .arg("--depos-root")
+            .arg(&root)
+            .arg("--manifest")
+            .arg(&manifest)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run depos sync");
+        assert!(
+            output.status.success(),
+            "sync with {} failed\n{}",
+            engine.display(),
+            describe(std::slice::from_ref(&output))
+        );
+        fs::read_to_string(
+            root.join("store")
+                .join(default_variant())
+                .join("engine_reuse/release/1.0.0/share/engine_reuse/build.txt"),
+        )
+        .expect("read store output")
+    };
+
+    let first_build = sync_with(&first_engine);
+    assert_eq!(
+        sync_with(&second_engine),
+        first_build,
+        "an identical engine at another path rebuilt the store"
+    );
+    assert_ne!(
+        sync_with(&different_engine),
+        first_build,
+        "a different engine binary reused a store built by another engine"
+    );
+}

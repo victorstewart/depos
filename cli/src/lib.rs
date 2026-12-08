@@ -581,8 +581,10 @@ struct MaterializationState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// The Depos engine a store was built with. Only its bytes count: identical
+/// binaries installed at different paths (one bootstrap per build tree) are
+/// the same engine and share stores.
 struct MaterializationEngineIdentity {
-    path: PathBuf,
     sha256: String,
 }
 
@@ -1366,7 +1368,6 @@ fn materialization_engine_identity(executable: &Path) -> Result<MaterializationE
     }
     Ok(MaterializationEngineIdentity {
         sha256: hash_file_sha256(&path)?,
-        path,
     })
 }
 
@@ -7004,11 +7005,6 @@ fn materialization_build_key(
         update_identity_field(&mut hasher, "dependency_package", package_id.as_bytes());
         update_identity_field(&mut hasher, "dependency_key", key.as_bytes());
     }
-    update_identity_field(
-        &mut hasher,
-        "engine_path",
-        engine.path.as_os_str().as_encoded_bytes(),
-    );
     update_identity_field(&mut hasher, "engine_sha256", engine.sha256.as_bytes());
     for input in toolchain_inputs {
         update_identity_field(
@@ -12263,9 +12259,23 @@ mod materialization_identity_tests {
         let second = materialization_engine_identity(&engine_path).expect("identify second engine");
         let second_key = build_key(&second, &[]);
 
-        assert_eq!(first.path, second.path);
         assert_ne!(first.sha256, second.sha256);
         assert_ne!(first_key, second_key);
+    }
+
+    #[test]
+    fn identical_engines_at_different_paths_share_materialization_key() {
+        let temp = tempfile::tempdir().expect("create engine fixture root");
+        let first_path = temp.path().join("first/depos");
+        let second_path = temp.path().join("second/depos");
+        for path in [&first_path, &second_path] {
+            fs::create_dir_all(path.parent().unwrap()).expect("create engine root");
+            fs::write(path, b"same-engine").expect("write engine");
+        }
+        let first = materialization_engine_identity(&first_path).expect("identify first engine");
+        let second = materialization_engine_identity(&second_path).expect("identify second engine");
+
+        assert_eq!(build_key(&first, &[]), build_key(&second, &[]));
     }
 
     #[test]
@@ -12859,7 +12869,6 @@ mod target_platform_tests {
 
         let provenance = SourceProvenance::default();
         let engine = MaterializationEngineIdentity {
-            path: PathBuf::from("/depos"),
             sha256: "engine".to_string(),
         };
         let host_key = materialization_build_key(
