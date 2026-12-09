@@ -409,7 +409,7 @@ fn identical_engines_at_different_paths_share_one_store() {
         format!(
             "NAME engine_reuse\nVERSION 1.0.0\nSYSTEM_LIBS NEVER\nSOURCE URL file://{archive}\nBUILD_SYSTEM MANUAL\nARTIFACT share/engine_reuse/build.txt\nMANUAL_INSTALL_SH <<'EOF'\n\
 mkdir -p \"$DEPO_PREFIX/share/engine_reuse\"\n\
-printf 'nonce=%s-%s\\n' \"$$\" \"$(date +%s)$RANDOM\" > \"$DEPO_PREFIX/share/engine_reuse/build.txt\"\n\
+printf 'nonce=%s-%s\\n' \"$$\" \"$(date +%s)$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')\" > \"$DEPO_PREFIX/share/engine_reuse/build.txt\"\n\
 EOF\n",
             archive = archive.display()
         ),
