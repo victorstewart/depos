@@ -372,4 +372,16 @@ exec "]=] "${DEPOS_CLI_OUTPUT_BINARY}" [=[" "$@"
       WILL_FAIL TRUE
       PASS_REGULAR_EXPRESSION "depos_depend_all expects a depofiles directory path"
   )
+
+  if (NOT CMAKE_CONFIGURATION_TYPES)
+    add_test(
+      NAME depos-cmake-depofile-edit-reconfigures
+      COMMAND
+        "${CMAKE_COMMAND}"
+        -DSMOKE_SOURCE_DIR=${DEPOS_SMOKE_SOURCE_DIR}
+        -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests/smoke-depofile-edit
+        -DDEPOS_EXECUTABLE=${DEPOS_CLI_OUTPUT_BINARY}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/depofile_edit_reconfigures.cmake"
+    )
+  endif()
 endif()

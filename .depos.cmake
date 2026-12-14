@@ -1044,6 +1044,11 @@ function(_depos_add_pending_depofile depofile name version target root local_mod
     _depos_depofile_search_root_from_path(_depos_search_root "${depofile}")
   endif()
 
+  # Registration happens only at configure time. Without this, an edited
+  # recipe keeps the build linked against the previous materialization until
+  # someone reconfigures by hand.
+  set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${depofile}")
+
   _depos_depofile_needs_register(_depos_needs_register "${depofile}" "${name}" "${version}" "${root}" ${local_mode})
   if (_depos_needs_register)
     get_property(_depos_pending GLOBAL PROPERTY DEPOS_PENDING_DEPOFILES)
