@@ -589,6 +589,14 @@ struct MaterializationEngineIdentity {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// The host compilers a SYSTEM-toolchain build resolves from PATH. Their bytes
+/// and what they report about themselves count, so a compiler upgraded in
+/// place, or another host with another compiler, never reuses these stores.
+struct SystemCompilerIdentity {
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ToolchainInputIdentity {
     declared_path: String,
     resolved_path: PathBuf,
@@ -598,6 +606,7 @@ struct ToolchainInputIdentity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MaterializationCacheInputs {
     engine: MaterializationEngineIdentity,
+    system_compiler: Option<SystemCompilerIdentity>,
     toolchain_inputs: BTreeMap<String, ToolchainInputIdentity>,
     registered_depofiles: BTreeMap<String, RegisteredDepofile>,
 }
@@ -1324,11 +1333,27 @@ impl MaterializationCacheInputs {
             }
             toolchain_inputs.insert(value.clone(), toolchain_input_identity(Path::new(value))?);
         }
+        let system_compiler = if selected.iter().any(|package| {
+            package.spec.origin == PackageOrigin::Local && package.spec.toolchain == ToolchainSource::System
+        }) {
+            Some(system_compiler_identity())
+        } else {
+            None
+        };
         Ok(Self {
             engine,
+            system_compiler,
             toolchain_inputs,
             registered_depofiles,
         })
+    }
+
+    fn system_compiler_for(&self, spec: &PackageSpec) -> Option<&SystemCompilerIdentity> {
+        if spec.toolchain == ToolchainSource::System {
+            self.system_compiler.as_ref()
+        } else {
+            None
+        }
     }
 
     fn registered_depofile(&self, spec: &PackageSpec) -> Result<&RegisteredDepofile> {
@@ -1369,6 +1394,56 @@ fn materialization_engine_identity(executable: &Path) -> Result<MaterializationE
     Ok(MaterializationEngineIdentity {
         sha256: hash_file_sha256(&path)?,
     })
+}
+
+/// CC and CXX as a SYSTEM-toolchain build will resolve them.
+fn system_compiler_identity() -> SystemCompilerIdentity {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let tools = default_system_tool_environment()
+        .into_iter()
+        .filter(|(name, _)| name == "CC" || name == "CXX")
+        .map(|(name, value)| {
+            let resolved = if Path::new(&value).is_absolute() {
+                Some(PathBuf::from(&value))
+            } else {
+                find_executable_in_path(&value)
+            };
+            (name, resolved)
+        })
+        .collect::<Vec<_>>();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let tools = Vec::<(String, Option<PathBuf>)>::new();
+    system_compiler_identity_for(&tools)
+}
+
+/// Each tool's resolved bytes, its `--version` (which names the target and,
+/// for a driver shim such as macOS's /usr/bin/clang, the real toolchain) and
+/// its `-dumpmachine` triple. A missing tool is recorded as missing; a build
+/// that needs it fails on its own.
+fn system_compiler_identity_for(tools: &[(String, Option<PathBuf>)]) -> SystemCompilerIdentity {
+    let mut hasher = Sha256::new();
+    update_identity_field(&mut hasher, "schema", b"depos-system-compiler-v1");
+    for (name, resolved) in tools {
+        update_identity_field(&mut hasher, "tool", name.as_bytes());
+        let Some(path) = resolved.as_ref().and_then(|path| canonical_path(path).ok()) else {
+            update_identity_field(&mut hasher, "missing", b"");
+            continue;
+        };
+        let digest = hash_file_sha256(&path).unwrap_or_default();
+        update_identity_field(&mut hasher, "sha256", digest.as_bytes());
+        for argument in ["--version", "-dumpmachine"] {
+            let output = std::process::Command::new(&path)
+                .arg(argument)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map(|output| output.stdout)
+                .unwrap_or_default();
+            update_identity_field(&mut hasher, argument, &output);
+        }
+    }
+    SystemCompilerIdentity {
+        sha256: format!("{:x}", hasher.finalize()),
+    }
 }
 
 fn toolchain_input_identity(path: &Path) -> Result<ToolchainInputIdentity> {
@@ -1808,6 +1883,7 @@ fn materialize_local_package(
         &dependency_keys,
         spec.target_platform,
         &cache_inputs.engine,
+        cache_inputs.system_compiler_for(spec),
         &toolchain_inputs,
     );
     if materialization_is_current(
@@ -6976,6 +7052,7 @@ fn materialization_build_key(
     dependency_keys: &[(String, String)],
     target_platform: TargetPlatform,
     engine: &MaterializationEngineIdentity,
+    system_compiler: Option<&SystemCompilerIdentity>,
     toolchain_inputs: &[&ToolchainInputIdentity],
 ) -> String {
     let mut hasher = Sha256::new();
@@ -7006,6 +7083,9 @@ fn materialization_build_key(
         update_identity_field(&mut hasher, "dependency_key", key.as_bytes());
     }
     update_identity_field(&mut hasher, "engine_sha256", engine.sha256.as_bytes());
+    if let Some(compiler) = system_compiler {
+        update_identity_field(&mut hasher, "system_compiler_sha256", compiler.sha256.as_bytes());
+    }
     for input in toolchain_inputs {
         update_identity_field(
             &mut hasher,
@@ -12243,6 +12323,7 @@ mod materialization_identity_tests {
             &[],
             TargetPlatform::Host,
             engine,
+            None,
             toolchain_inputs,
         )
     }
@@ -12302,6 +12383,77 @@ mod materialization_identity_tests {
         assert_eq!(first.resolved_path, second.resolved_path);
         assert_ne!(first.tree_sha256, second.tree_sha256);
         assert_ne!(first_key, second_key);
+    }
+
+    #[cfg(unix)]
+    fn fake_compiler(path: &Path, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).expect("create compiler root");
+        fs::write(
+            path,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -dumpmachine ]; then echo x86_64-pc-linux-gnu; else echo '{version}'; fi\n"
+            ),
+        )
+        .expect("write compiler");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make compiler executable");
+    }
+
+    #[cfg(unix)]
+    fn compiler_key(engine: &MaterializationEngineIdentity, compiler: &Path) -> String {
+        let identity = system_compiler_identity_for(&[
+            ("CC".to_string(), Some(compiler.to_path_buf())),
+            ("CXX".to_string(), Some(compiler.to_path_buf())),
+        ]);
+        materialization_build_key(
+            "depofile",
+            &SourceProvenance::default(),
+            &[],
+            TargetPlatform::Host,
+            engine,
+            Some(&identity),
+            &[],
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_compiler_upgrade_in_place_changes_materialization_key() {
+        let temp = tempfile::tempdir().expect("create compiler fixture root");
+        let engine = MaterializationEngineIdentity { sha256: "engine".to_string() };
+        let compiler = temp.path().join("bin/cc");
+        fake_compiler(&compiler, "clang version 21.1.0");
+        let first = compiler_key(&engine, &compiler);
+        assert_eq!(first, compiler_key(&engine, &compiler), "an unchanged compiler keeps its key");
+
+        fake_compiler(&compiler, "clang version 22.0.0");
+        assert_ne!(first, compiler_key(&engine, &compiler));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosts_with_different_system_compilers_do_not_share_materialization_key() {
+        let temp = tempfile::tempdir().expect("create compiler fixture root");
+        let engine = MaterializationEngineIdentity { sha256: "engine".to_string() };
+        let first = temp.path().join("one/cc");
+        let second = temp.path().join("two/cc");
+        let third = temp.path().join("three/cc");
+        fake_compiler(&first, "clang version 21.1.0");
+        fake_compiler(&second, "gcc (GCC) 15.2.1");
+        fake_compiler(&third, "clang version 21.1.0");
+        assert_ne!(compiler_key(&engine, &first), compiler_key(&engine, &second));
+        // The same compiler installed elsewhere is the same compiler.
+        assert_eq!(compiler_key(&engine, &first), compiler_key(&engine, &third));
+    }
+
+    #[test]
+    fn system_compiler_counts_only_for_system_toolchain_builds() {
+        let engine = MaterializationEngineIdentity { sha256: "engine".to_string() };
+        let compiler = system_compiler_identity_for(&[("CC".to_string(), None)]);
+        let with = materialization_build_key(
+            "depofile", &SourceProvenance::default(), &[], TargetPlatform::Host, &engine, Some(&compiler), &[],
+        );
+        assert_ne!(with, build_key(&engine, &[]));
     }
 
     #[test]
@@ -12877,6 +13029,7 @@ mod target_platform_tests {
             &[],
             TargetPlatform::Host,
             &engine,
+            None,
             &[],
         );
         let ios_key = materialization_build_key(
@@ -12885,6 +13038,7 @@ mod target_platform_tests {
             &[],
             TargetPlatform::Ios,
             &engine,
+            None,
             &[],
         );
         assert_ne!(host_key, ios_key);
