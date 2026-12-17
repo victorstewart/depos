@@ -7234,7 +7234,8 @@ fn write_export_manifest(
         contents.push_str(&display_path(&relative_path));
         contents.push('\n');
     }
-    fs::write(&path, contents).with_context(|| format!("failed to write {}", path.display()))
+    // Other packages scan these manifests while independent exports are published.
+    write_file_atomically(&path, contents.as_bytes())
 }
 
 fn read_export_manifest(
@@ -12211,6 +12212,31 @@ mod artifact_directory_export_tests {
         fs::write(&depofile, "NAME demo\nVERSION 1\nARTIFACT lib\n")
             .expect("write directory export DepoFile");
         parse_depofile(&depofile).expect("parse directory export DepoFile")
+    }
+
+    #[test]
+    fn replacing_export_manifest_preserves_open_reader_snapshot() {
+        use std::io::Read;
+
+        let temp = tempfile::tempdir().expect("create export fixture");
+        let root = temp.path();
+        let spec = artifact_directory_spec(root);
+        let variant = default_variant();
+        let path = export_manifest_path(root, &spec.name, &spec.namespace, &spec.version, &variant);
+        let publish = |name: &str| {
+            write_export_manifest(root, &spec, &variant, root, &[PathBuf::from(name)])
+                .expect("publish export manifest");
+        };
+        publish("lib/first");
+        let mut reader = fs::File::open(&path).expect("open first manifest");
+        let first = fs::read(&path).expect("read first manifest");
+        publish("lib/second");
+
+        let mut snapshot = Vec::new();
+        reader.read_to_end(&mut snapshot).expect("finish reading");
+        assert_eq!(snapshot, first);
+        let current = read_export_manifest_path(&path).expect("read new manifest");
+        assert_eq!(current.paths, [PathBuf::from("lib/second")]);
     }
 
     #[test]
