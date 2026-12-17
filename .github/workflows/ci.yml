@@ -5,8 +5,10 @@ on:
   push:
     branches:
       - main
-      - multi-os
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -25,7 +27,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -49,44 +51,16 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
+      # Concurrent Linux fixtures can fork while another fixture still has its
+      # emulator open for writing, making binfmt registration fail with ETXTBSY.
+      # Serialize test cases only. The concurrent sync tests still spawn peers.
       - name: Rust tests (Linux)
         if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          log="$(mktemp)"
-          if ! cargo test --locked --manifest-path cli/Cargo.toml -j"$(nproc)" 2>&1 | tee "$log"; then
-            echo "::error::Linux cargo test failed; recent output follows"
-            mapfile -t tail_lines < <(tail -n 60 "$log")
-            printf '%s\n' "${tail_lines[@]}"
-            chunk_size=20
-            for ((start=0; start<${#tail_lines[@]}; start+=chunk_size)); do
-              end=$((start + chunk_size))
-              if (( end > ${#tail_lines[@]} )); then
-                end=${#tail_lines[@]}
-              fi
-              block=$(printf '%s \\n ' "${tail_lines[@]:start:end-start}")
-              block=${block//'%'/'%25'}
-              block=${block//$'\r'/'%0D'}
-              block=${block//$'\n'/'%0A'}
-              printf '::error::Linux cargo test tail [%d-%d]: %s\n' "$((start + 1))" "$end" "$block"
-            done
-            grep -E 'test .*FAILED|failures:|panicked at|error:' "$log" | tail -n 20 | while IFS= read -r line; do
-              printf '::error::%s\n' "$line"
-            done
-            exit 1
-          fi
+        run: cargo test --locked --manifest-path cli/Cargo.toml -- --test-threads=1
 
-      - name: Rust tests (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: cargo test --locked --manifest-path cli/Cargo.toml -j"$(sysctl -n hw.ncpu)"
-
-      - name: Rust tests (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        # Keep the default Windows lane fast. Heavy WSL/provider coverage lives in provider-ci.yml.
-        run: cargo test --locked --manifest-path cli/Cargo.toml -j $env:NUMBER_OF_PROCESSORS
+      - name: Rust tests (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: cargo test --locked --manifest-path cli/Cargo.toml
 
       - name: Cargo fmt
         if: runner.os == 'Linux'

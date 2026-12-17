@@ -1334,7 +1334,8 @@ impl MaterializationCacheInputs {
             toolchain_inputs.insert(value.clone(), toolchain_input_identity(Path::new(value))?);
         }
         let system_compiler = if selected.iter().any(|package| {
-            package.spec.origin == PackageOrigin::Local && package.spec.toolchain == ToolchainSource::System
+            package.spec.origin == PackageOrigin::Local
+                && package.spec.toolchain == ToolchainSource::System
         }) {
             Some(system_compiler_identity())
         } else {
@@ -7090,7 +7091,11 @@ fn materialization_build_key(
     }
     update_identity_field(&mut hasher, "engine_sha256", engine.sha256.as_bytes());
     if let Some(compiler) = system_compiler {
-        update_identity_field(&mut hasher, "system_compiler_sha256", compiler.sha256.as_bytes());
+        update_identity_field(
+            &mut hasher,
+            "system_compiler_sha256",
+            compiler.sha256.as_bytes(),
+        );
     }
     for input in toolchain_inputs {
         update_identity_field(
@@ -12428,7 +12433,8 @@ mod materialization_identity_tests {
             ),
         )
         .expect("write compiler");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make compiler executable");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .expect("make compiler executable");
     }
 
     #[cfg(unix)]
@@ -12452,11 +12458,17 @@ mod materialization_identity_tests {
     #[test]
     fn system_compiler_upgrade_in_place_changes_materialization_key() {
         let temp = tempfile::tempdir().expect("create compiler fixture root");
-        let engine = MaterializationEngineIdentity { sha256: "engine".to_string() };
+        let engine = MaterializationEngineIdentity {
+            sha256: "engine".to_string(),
+        };
         let compiler = temp.path().join("bin/cc");
         fake_compiler(&compiler, "clang version 21.1.0");
         let first = compiler_key(&engine, &compiler);
-        assert_eq!(first, compiler_key(&engine, &compiler), "an unchanged compiler keeps its key");
+        assert_eq!(
+            first,
+            compiler_key(&engine, &compiler),
+            "an unchanged compiler keeps its key"
+        );
 
         fake_compiler(&compiler, "clang version 22.0.0");
         assert_ne!(first, compiler_key(&engine, &compiler));
@@ -12466,24 +12478,37 @@ mod materialization_identity_tests {
     #[test]
     fn hosts_with_different_system_compilers_do_not_share_materialization_key() {
         let temp = tempfile::tempdir().expect("create compiler fixture root");
-        let engine = MaterializationEngineIdentity { sha256: "engine".to_string() };
+        let engine = MaterializationEngineIdentity {
+            sha256: "engine".to_string(),
+        };
         let first = temp.path().join("one/cc");
         let second = temp.path().join("two/cc");
         let third = temp.path().join("three/cc");
         fake_compiler(&first, "clang version 21.1.0");
         fake_compiler(&second, "gcc (GCC) 15.2.1");
         fake_compiler(&third, "clang version 21.1.0");
-        assert_ne!(compiler_key(&engine, &first), compiler_key(&engine, &second));
+        assert_ne!(
+            compiler_key(&engine, &first),
+            compiler_key(&engine, &second)
+        );
         // The same compiler installed elsewhere is the same compiler.
         assert_eq!(compiler_key(&engine, &first), compiler_key(&engine, &third));
     }
 
     #[test]
     fn system_compiler_counts_only_for_system_toolchain_builds() {
-        let engine = MaterializationEngineIdentity { sha256: "engine".to_string() };
+        let engine = MaterializationEngineIdentity {
+            sha256: "engine".to_string(),
+        };
         let compiler = system_compiler_identity_for(&[("CC".to_string(), None)]);
         let with = materialization_build_key(
-            "depofile", &SourceProvenance::default(), &[], TargetPlatform::Host, &engine, Some(&compiler), &[],
+            "depofile",
+            &SourceProvenance::default(),
+            &[],
+            TargetPlatform::Host,
+            &engine,
+            Some(&compiler),
+            &[],
         );
         assert_ne!(with, build_key(&engine, &[]));
     }
