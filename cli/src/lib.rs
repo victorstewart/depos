@@ -13160,7 +13160,9 @@ mod target_platform_tests {
             let roots = prefix.split(host_path_separator()).collect::<Vec<_>>();
             assert_eq!(roots.len(), 2, "one entry per dependency root: {prefix}");
             assert!(
-                roots.iter().all(|root| !root.is_empty() && !root.contains(';')),
+                roots
+                    .iter()
+                    .all(|root| !root.is_empty() && !root.contains(';')),
                 "CMake splits this environment variable on the host separator only: {prefix}"
             );
         }
@@ -13285,7 +13287,7 @@ mod url_download_tests {
     use std::io::Write as _;
     use std::net::TcpListener;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn read_request(stream: &mut std::net::TcpStream) {
         stream
@@ -13299,6 +13301,7 @@ mod url_download_tests {
     fn aborts_stalled_url_download_at_transfer_deadline() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stalled HTTP fixture");
         let address = listener.local_addr().expect("read stalled fixture address");
+        let (done, stalled) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept stalled request");
             read_request(&mut stream);
@@ -13306,25 +13309,30 @@ mod url_download_tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n")
                 .expect("write stalled response headers");
             stream.flush().expect("flush stalled response headers");
-            thread::sleep(Duration::from_millis(750));
+            // Keep the response open until curl exits. Bound the wait if the
+            // transfer timeout is accidentally removed.
+            let _ = stalled.recv_timeout(Duration::from_secs(5));
         });
         let temp = tempfile::tempdir().expect("create stalled download root");
         let archive = temp.path().join("stalled.tar");
-        let started = Instant::now();
+        let mut log = String::new();
         let error = download_url_archive_with_limits(
             &format!("http://{address}/archive"),
             &archive,
-            &mut String::new(),
+            &mut log,
             UrlDownloadLimits {
                 bytes: 1_024,
                 transfer_timeout: Duration::from_millis(100),
             },
         )
         .expect_err("stalled download should fail");
-        let elapsed = started.elapsed();
+        drop(done);
         server.join().expect("join stalled fixture");
 
-        assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
+        // curl reports 28 for a transfer timeout. Process startup is outside
+        // that deadline and can take longer than the transfer on Windows.
+        assert!(log.contains("--max-time 0.100 "), "{log}");
+        assert!(log.contains("curl: (28)"), "{error:#}");
         assert!(format!("{error:#}").contains("transfer limit"));
     }
 
