@@ -13077,6 +13077,71 @@ mod target_platform_tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].1, "ios");
     }
+
+    #[test]
+    fn hands_every_dependency_root_to_cmake_as_a_host_path_list() {
+        let temp = tempfile::tempdir().expect("create prefix path fixture root");
+        let paths = portable_command_paths(temp.path()).expect("create portable command paths");
+        let catalog = builtin_catalog();
+        let spec = catalog[0].clone();
+        let dependencies = catalog[1..3].to_vec();
+        let prefix_path = |environment: &[(String, String)]| {
+            environment
+                .iter()
+                .find(|(name, _)| name == "CMAKE_PREFIX_PATH")
+                .map(|(_, value)| value.clone())
+                .expect("CMAKE_PREFIX_PATH is exported")
+        };
+
+        let portable = prefix_path(&build_portable_command_environment(
+            &spec,
+            &dependencies,
+            &paths,
+        ));
+        #[allow(unused_mut)]
+        let mut prefixes = vec![portable.clone()];
+        #[cfg(target_os = "linux")]
+        prefixes.push(prefix_path(
+            &build_command_environment(&spec, &dependencies, None)
+                .expect("build sandbox command environment"),
+        ));
+        for prefix in &prefixes {
+            let roots = prefix.split(host_path_separator()).collect::<Vec<_>>();
+            assert_eq!(roots.len(), 2, "one entry per dependency root: {prefix}");
+            assert!(
+                roots.iter().all(|root| !root.is_empty() && !root.contains(';')),
+                "CMake splits this environment variable on the host separator only: {prefix}"
+            );
+        }
+
+        // CMake itself must find a header under each root through the environment.
+        let Some(cmake) = find_executable_in_path("cmake") else {
+            return;
+        };
+        for (index, root) in portable.split(host_path_separator()).enumerate() {
+            let include = Path::new(root).join("include");
+            fs::create_dir_all(&include).expect("create dependency include directory");
+            fs::write(include.join(format!("prefix_probe_{index}.h")), "")
+                .expect("write dependency header");
+        }
+        let script = temp.path().join("find.cmake");
+        fs::write(
+            &script,
+            "foreach(index 0 1)\n  find_path(found_${index} prefix_probe_${index}.h NO_PACKAGE_ROOT_PATH NO_CMAKE_PATH NO_SYSTEM_ENVIRONMENT_PATH NO_CMAKE_SYSTEM_PATH)\n  if (NOT found_${index})\n    message(FATAL_ERROR \"prefix_probe_${index}.h not found through CMAKE_PREFIX_PATH=$ENV{CMAKE_PREFIX_PATH}\")\n  endif()\nendforeach()\n",
+        )
+        .expect("write find script");
+        let output = Command::new(cmake)
+            .arg("-P")
+            .arg(&script)
+            .env("CMAKE_PREFIX_PATH", &portable)
+            .output()
+            .expect("run cmake");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[cfg(test)]
